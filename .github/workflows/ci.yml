@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # portal-common is a separate repository. Install it into the local Maven repository first.
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/portal-common
+          path: .portal-common
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: Install portal-common
+        run: mvn -B -f .portal-common/pom.xml -DskipTests install
+      - name: Build and test
+        run: mvn -B verify
+      - name: Build image
+        run: docker build --build-context portal-common=.portal-common -t ${{ github.event.repository.name }} .

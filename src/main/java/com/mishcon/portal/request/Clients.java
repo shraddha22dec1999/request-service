@@ -1,24 +1,19 @@
 package com.mishcon.portal.request;
 
+import com.mishcon.portal.common.BffClient;
 import java.util.List;
 import java.util.Map;
-import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
 
-/** REST calls to the catalog and provisioning services. */
+/** Calls to the catalogue, provisioning and audit services. All of them go through the BFF. */
 @Component
 class Clients {
-    private final RestClient catalog;
-    private final RestClient provisioning;
-    private final RestClient audit;
+    private final RestClient bff;
 
-    Clients(@Value("${portal.catalog.url}") String catalogUrl,
-            @Value("${portal.provisioning.url}") String provisioningUrl,
-            @Value("${portal.audit.url}") String auditUrl) {
-        this.catalog = RestClient.builder().baseUrl(catalogUrl).build();
-        this.provisioning = RestClient.builder().baseUrl(provisioningUrl).build();
-        this.audit = RestClient.builder().baseUrl(auditUrl).build();
+    Clients(BffClient bff) {
+        this.bff = bff.http();
     }
 
     record CatalogueView(String id, String name, String l1, String l2) {}
@@ -30,15 +25,15 @@ class Clients {
     record JobView(long id, String status, String message) {}
 
     CatalogueDetail catalogue(String id) {
-        return catalog.get().uri("/api/v1/catalogues/internal/{id}", id).retrieve().body(CatalogueDetail.class);
+        return bff.get().uri("/api/v1/catalogues/internal/{id}", id).retrieve().body(CatalogueDetail.class);
     }
 
     JobView provision(Map<String, Object> grant) {
-        return provisioning.post().uri("/internal/provisioning/jobs").body(grant).retrieve().body(JobView.class);
+        return bff.post().uri("/internal/provisioning/jobs").body(grant).retrieve().body(JobView.class);
     }
 
     List<Map<String, Object>> activity(String requestId) {
-        return audit.get().uri("/api/v1/audit?requestId={r}", requestId).retrieve()
-                .body(new org.springframework.core.ParameterizedTypeReference<List<Map<String, Object>>>() {});
+        return bff.get().uri("/internal/audit?requestId={r}", requestId).retrieve()
+                .body(new ParameterizedTypeReference<List<Map<String, Object>>>() {});
     }
 }

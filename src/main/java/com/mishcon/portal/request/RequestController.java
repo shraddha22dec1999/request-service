@@ -33,7 +33,7 @@ public class RequestController {
             @Min(0) @Max(30) int days,
             /** Only for OPA configuration changes. Example: catalogs/iam_catalogue/visible_to */
             String opaPath,
-            Map<String, Object> opaValue) {}
+            Object opaValue) {}
 
     public record DecisionRequest(@NotNull ApprovalStep.Decision decision, String comment) {}
 
@@ -42,17 +42,19 @@ public class RequestController {
     // ---- views -----------------------------------------------------------------
 
     public record StepView(String level, List<String> assignees, String delegatedFrom, String decision,
-                           String decidedBy, Instant decidedAt, String comment, boolean current) {}
+                           String decidedBy, Instant decidedAt, String comment, String note, boolean current) {}
 
-    public record RequestView(String id, String catalogueId, String capability, String option, String requester,
+    public record RequestView(String id, String catalogueId, String catalogueName, String capability, String risk,
+                              String option, String requester,
                               String backupOwner, String justification, boolean permanent, int months, int days,
                               String status, Instant createdAt, Instant decidedAt, String opaPath, List<StepView> steps) {
         static RequestView of(AccessRequest r) {
             ApprovalStep cur = r.current();
             List<StepView> steps = r.steps.stream().map(s -> new StepView(s.level, RequestService.csv(s.assignees),
                     s.delegatedFrom, s.decision == null ? null : s.decision.name(), s.decidedBy, s.decidedAt, s.comment,
-                    s == cur && r.status == AccessRequest.Status.PENDING_APPROVAL)).toList();
-            return new RequestView(r.id(), r.catalogueId, r.capability, r.optionName, r.requester, r.backupOwner,
+                    s.note, s == cur && r.status == AccessRequest.Status.PENDING_APPROVAL)).toList();
+            return new RequestView(r.id(), r.catalogueId, r.catalogueName, r.capability, r.risk, r.optionName,
+                    r.requester, r.backupOwner,
                     r.justification, r.permanent, r.months, r.days, r.status.name(), r.createdAt, r.decidedAt,
                     r.opaPath, steps);
         }
@@ -66,7 +68,10 @@ public class RequestController {
         return RequestView.of(service.create(in, user));
     }
 
-    /** scope = mine | approvals | decided */
+    /**
+     * scope = mine (raised by me or I am the backup owner) | approvals (waiting for me) | decided (by me)
+     * | involved (every request I can see) | all (super admins only)
+     */
     @GetMapping
     public List<RequestView> list(@RequestParam(defaultValue = "mine") String scope, @RequestHeader("X-User") String user) {
         return service.list(scope, user).stream().map(RequestView::of).toList();
@@ -90,6 +95,12 @@ public class RequestController {
     @PostMapping("/{id}/delegate")
     public RequestView delegate(@PathVariable String id, @Valid @RequestBody DelegateRequest in, @RequestHeader("X-User") String user) {
         return RequestView.of(service.delegate(id, user, in.to()));
+    }
+
+    /** Internal: ask OPA again who should approve every waiting step. The BFF calls it after an availability change. */
+    @PostMapping("/internal/reroute")
+    public Map<String, Integer> reroute() {
+        return Map.of("rerouted", service.rerouteNow());
     }
 
     @PostMapping("/{id}/cancel")

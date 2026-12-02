@@ -15,7 +15,11 @@ public class AccessRequest {
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     Long seq;
     String catalogueId;
+    /** Copied from the catalogue when the request is raised, so approvers who cannot see it still get a name. */
+    String catalogueName;
     String capability;
+    /** Low, Medium or High. Copied from the capability card. */
+    String risk;
     String optionName;
     String requester;
     String backupOwner;

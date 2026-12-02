@@ -23,6 +23,9 @@ public class ApprovalStep {
     Instant decidedAt;
     @Column(length = 1000)
     String comment;
+    /** Why the approver changed: a delegation or an escalation. */
+    @Column(length = 500)
+    String note;
 
     @ManyToOne(optional = false)
     @JoinColumn(name = "request_seq")

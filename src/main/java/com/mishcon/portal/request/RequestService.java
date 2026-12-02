@@ -64,7 +64,12 @@ public class RequestService {
 
         AccessRequest r = new AccessRequest(in.catalogueId(), in.capability(), in.option(), user, in.backupOwner(),
                 in.justification(), in.permanent(), in.months(), in.days());
+        r.catalogueName = cat.catalogue().name();
+        r.risk = cap.risk();
         if (in.opaPath() != null && !in.opaPath().isBlank()) {
+            if (in.opaValue() == null) {
+                throw ApiException.badRequest("BAD_OPA_VALUE", "opaValue is required with opaPath");
+            }
             r.opaPath = in.opaPath();
             try {
                 r.opaValueJson = json.writeValueAsString(in.opaValue());
@@ -153,6 +158,7 @@ public class RequestService {
         input.put("delegate_to", to);
         opa.require(input);
 
+        step.note = "Delegated by " + user + (step.assignees.equals(user) ? "" : " (was " + step.assignees + ")");
         step.delegatedFrom = user;
         step.assignees = to;
         events.audit(user, "request.delegated", r.id(), step.level + " delegated to " + to);
@@ -186,7 +192,7 @@ public class RequestService {
         if (r.opaPath != null) {
             grant.put("opaPath", r.opaPath);
             try {
-                grant.put("opaValue", json.readValue(r.opaValueJson, Map.class));
+                grant.put("opaValue", json.readValue(r.opaValueJson, Object.class));
             } catch (JsonProcessingException e) {
                 throw new IllegalStateException(e);
             }
@@ -219,14 +225,33 @@ public class RequestService {
     @Transactional(readOnly = true)
     public List<AccessRequest> list(String scope, String user) {
         return switch (scope) {
-            case "mine" -> repo.findByRequesterOrderBySeqDesc(user);
+            case "mine" -> repo.findAllByOrderBySeqDesc().stream()
+                    .filter(r -> r.requester.equals(user) || user.equals(r.backupOwner)).toList();
+            case "involved" -> isAdmin(user) ? repo.findAllByOrderBySeqDesc()
+                    : repo.findAllByOrderBySeqDesc().stream().filter(r -> involves(r, user)).toList();
+            case "all" -> {
+                if (!isAdmin(user)) {
+                    throw ApiException.forbidden("Only super admins can see every request");
+                }
+                yield repo.findAllByOrderBySeqDesc();
+            }
             case "approvals" -> repo.findByStatusOrderBySeqDesc(AccessRequest.Status.PENDING_APPROVAL).stream()
                     .filter(r -> !r.requester.equals(user))
                     .filter(r -> superAdmins.contains(user) || csv(r.current().assignees).contains(user)).toList();
             case "decided" -> repo.findAllByOrderBySeqDesc().stream()
                     .filter(r -> r.steps.stream().anyMatch(s -> user.equals(s.decidedBy))).toList();
-            default -> throw ApiException.badRequest("BAD_SCOPE", "scope must be mine, approvals or decided");
+            default -> throw ApiException.badRequest("BAD_SCOPE", "scope must be mine, approvals, decided, involved or all");
         };
+    }
+
+    private boolean isAdmin(String user) {
+        return opa.decide(Map.of("action", "admin", "user", user)).allow();
+    }
+
+    /** Same people as OPA's "view" rule: requester, backup owner and anyone on the approval chain. */
+    private static boolean involves(AccessRequest r, String user) {
+        return r.requester.equals(user) || user.equals(r.backupOwner) || r.steps.stream().anyMatch(s ->
+                csv(s.assignees).contains(user) || user.equals(s.decidedBy) || user.equals(s.delegatedFrom));
     }
 
     public List<Map<String, Object>> activity(String id, String user) {
@@ -244,6 +269,13 @@ public class RequestService {
     @Scheduled(fixedDelay = 300_000, initialDelay = 60_000)
     @Transactional
     public void reroute() {
+        rerouteNow();
+    }
+
+    /** Returns how many steps moved. */
+    @Transactional
+    public int rerouteNow() {
+        int moved = 0;
         for (AccessRequest r : repo.findByStatusOrderBySeqDesc(AccessRequest.Status.PENDING_APPROVAL)) {
             ApprovalStep s = r.current();
             if (s == null || s.delegatedFrom != null) continue;
@@ -252,10 +284,13 @@ public class RequestService {
             if (!now.isEmpty() && !new LinkedHashSet<>(now).equals(new LinkedHashSet<>(csv(s.assignees)))) {
                 String before = s.assignees;
                 s.assignees = String.join(",", now);
+                s.note = "Moved from " + before + " to " + s.assignees + " (approver availability changed)";
+                moved++;
                 events.audit("system", "request.escalated", r.id(), s.level + " moved from " + before + " to " + s.assignees);
                 notifyCurrent(r, "Approval needed (escalated)");
             }
         }
+        return moved;
     }
 
     // ---- helpers -------------------------------------------------------------------
