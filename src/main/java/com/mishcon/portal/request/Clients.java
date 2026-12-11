@@ -7,7 +7,7 @@ import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
 
-/** Calls to the catalogue, provisioning and audit services. All of them go through the BFF. */
+/** Reads from the catalogue and audit services, through the BFF. Provisioning is asked through Kafka. */
 @Component
 class Clients {
     private final RestClient bff;
@@ -22,14 +22,8 @@ class Clients {
 
     record CatalogueDetail(CatalogueView catalogue, List<CapabilityView> capabilities) {}
 
-    record JobView(long id, String status, String message) {}
-
     CatalogueDetail catalogue(String id) {
         return bff.get().uri("/api/v1/catalogues/internal/{id}", id).retrieve().body(CatalogueDetail.class);
-    }
-
-    JobView provision(Map<String, Object> grant) {
-        return bff.post().uri("/internal/provisioning/jobs").body(grant).retrieve().body(JobView.class);
     }
 
     List<Map<String, Object>> activity(String requestId) {

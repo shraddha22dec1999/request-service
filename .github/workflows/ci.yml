@@ -8,8 +8,14 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    # SonarQube runs only when the repository has the SONAR_TOKEN secret and SONAR_HOST_URL variable.
+    env:
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+      SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # full history, so SonarQube can attribute new code
       # portal-common is a separate repository. Install it into the local Maven repository first.
       - uses: actions/checkout@v4
         with:
@@ -24,5 +30,8 @@ jobs:
         run: mvn -B -f .portal-common/pom.xml -DskipTests install
       - name: Build and test
         run: mvn -B verify
+      - name: SonarQube analysis
+        if: env.SONAR_TOKEN != '' && env.SONAR_HOST_URL != ''
+        run: mvn -B sonar:sonar -Dsonar.host.url="$SONAR_HOST_URL" -Dsonar.token="$SONAR_TOKEN"
       - name: Build image
         run: docker build --build-context portal-common=.portal-common -t ${{ github.event.repository.name }} .

@@ -11,6 +11,17 @@ spring:
     hibernate:
       ddl-auto: update
     open-in-view: false
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    producer:
+      acks: all
+      properties:
+        enable.idempotence: true
+        # Do not hold a user request for long when the broker is down: give up and log.
+        max.block.ms: 5000
+    consumer:
+      group-id: ${spring.application.name}
+      auto-offset-reset: earliest
 portal:
   # Every call to another portal service goes through the BFF (self-service-portal gateway).
   bff:
@@ -25,7 +36,31 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info
+        # Services are on the private network only. The BFF does not route /actuator.
+        include: health,info,metrics,prometheus
+  endpoint:
+    health:
+      # /actuator/health/liveness and /actuator/health/readiness (used by the Compose healthcheck).
+      probes:
+        enabled: true
+      show-details: always
+  info:
+    java:
+      enabled: true
+    os:
+      enabled: true
+  metrics:
+    tags:
+      application: ${spring.application.name}
+# OpenAPI at /v3/api-docs, Swagger UI at /swagger-ui.html. The BFF shows all services in one
+# Swagger UI. Set SWAGGER_ENABLED=false in production.
+springdoc:
+  api-docs:
+    enabled: ${SWAGGER_ENABLED:true}
+  swagger-ui:
+    enabled: ${SWAGGER_ENABLED:true}
+  # The BFF blocks /internal paths from outside, so they are not documented.
+  paths-to-exclude: /internal/**, /api/v1/*/internal/**
 ---
 spring:
   config:
