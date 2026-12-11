@@ -5,10 +5,15 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mishcon.portal.common.ApiException;
 import com.mishcon.portal.common.EventPublisher;
 import com.mishcon.portal.common.OpaClient;
+import com.mishcon.portal.common.events.ProvisioningCompleted;
+import com.mishcon.portal.common.events.ProvisioningRequested;
+import com.mishcon.portal.common.events.Topics;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.Optional;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -23,10 +28,16 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestClientException;
 
-/** The request life cycle: create, approve or reject, delegate, cancel, then hand over to provisioning. */
+/**
+ * The request life cycle: create, approve or reject, delegate, cancel, then hand over to
+ * provisioning through Kafka. The request waits in PROVISIONING until provisioning-service
+ * reports the outcome on portal.provisioning.completed.
+ */
 @Service
 public class RequestService {
     private static final Logger log = LoggerFactory.getLogger(RequestService.class);
+    /** How long a request may wait in PROVISIONING before the hand-over event is sent again. */
+    static final Duration PROVISIONING_RESEND_AFTER = Duration.ofMinutes(2);
 
     private final RequestRepository repo;
     private final OpaClient opa;
@@ -178,32 +189,72 @@ public class RequestService {
         return repo.save(r);
     }
 
+    /** Marks the request PROVISIONING and asks provisioning-service, after the commit, to grant it. */
     private void provision(AccessRequest r) {
         r.status = AccessRequest.Status.PROVISIONING;
-        Map<String, Object> grant = new HashMap<>();
-        grant.put("requestId", r.id());
-        grant.put("catalogueId", r.catalogueId);
-        grant.put("capability", r.capability);
-        grant.put("option", r.optionName);
-        grant.put("requester", r.requester);
-        grant.put("permanent", r.permanent);
-        grant.put("months", r.months);
-        grant.put("days", r.days);
+        events.publish(Topics.PROVISIONING_REQUESTED, r.id(), provisioningRequested(r));
+    }
+
+    private ProvisioningRequested provisioningRequested(AccessRequest r) {
+        Object opaValue = null;
         if (r.opaPath != null) {
-            grant.put("opaPath", r.opaPath);
             try {
-                grant.put("opaValue", json.readValue(r.opaValueJson, Object.class));
+                opaValue = json.readValue(r.opaValueJson, Object.class);
             } catch (JsonProcessingException e) {
                 throw new IllegalStateException(e);
             }
         }
-        try {
-            Clients.JobView job = clients.provision(grant);
-            r.status = "SUCCEEDED".equals(job.status()) ? AccessRequest.Status.ACTIVE : AccessRequest.Status.FAILED;
-        } catch (RestClientException e) {
-            log.warn("Provisioning call failed for {}: {}", r.id(), e.getMessage());
-            r.status = AccessRequest.Status.FAILED;
-            events.audit("system", "provisioning.unreachable", r.id(), "Provisioning service could not be reached");
+        return new ProvisioningRequested(EventPublisher.newId(), Instant.now(), r.id(), r.catalogueId, r.capability,
+                r.optionName, r.requester, r.permanent, r.months, r.days, r.opaPath, opaValue);
+    }
+
+    /**
+     * Applies a provisioning outcome. SUCCEEDED makes the request ACTIVE (also after a successful
+     * retry of a failed job); FAILED marks a waiting request FAILED. Stale or repeated events are
+     * ignored. A revocation does not change the request status.
+     */
+    @Transactional
+    public void onProvisioningCompleted(ProvisioningCompleted e) {
+        Optional<AccessRequest> found = repo.findById(AccessRequest.seqOf(e.requestId()));
+        if (found.isEmpty()) {
+            log.warn("Provisioning result for unknown request {}", e.requestId());
+            return;
+        }
+        AccessRequest r = found.get();
+        AccessRequest.Status before = r.status;
+        switch (e.status()) {
+            case SUCCEEDED -> {
+                if (before == AccessRequest.Status.PROVISIONING || before == AccessRequest.Status.FAILED) {
+                    r.status = AccessRequest.Status.ACTIVE;
+                }
+            }
+            case FAILED -> {
+                if (before == AccessRequest.Status.PROVISIONING) {
+                    r.status = AccessRequest.Status.FAILED;
+                }
+            }
+            case REVOKED -> { }
+        }
+        if (r.status != before) {
+            repo.save(r);
+            log.info("{} is now {} (provisioning job {} {})", r.id(), r.status, e.jobId(), e.status());
+        }
+    }
+
+    /**
+     * Every 2 minutes: send the hand-over again for requests still waiting in PROVISIONING (the
+     * first event may have been lost while the broker was down). Provisioning is idempotent per
+     * request, so a repeat only re-publishes the outcome.
+     */
+    @Scheduled(fixedDelay = 120_000, initialDelay = 120_000)
+    @Transactional(readOnly = true)
+    public void resendStuckProvisioning() {
+        Instant cutoff = Instant.now().minus(PROVISIONING_RESEND_AFTER);
+        for (AccessRequest r : repo.findByStatusOrderBySeqDesc(AccessRequest.Status.PROVISIONING)) {
+            if (r.decidedAt != null && r.decidedAt.isBefore(cutoff)) {
+                log.info("{} still provisioning since {}; sending the hand-over again", r.id(), r.decidedAt);
+                events.publish(Topics.PROVISIONING_REQUESTED, r.id(), provisioningRequested(r));
+            }
         }
     }
 

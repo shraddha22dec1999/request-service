@@ -17,6 +17,13 @@
   <properties>
     <java.version>21</java.version>
     <portal-common.version>1.0.0-SNAPSHOT</portal-common.version>
+    <!-- Code quality: mvn verify sonar:sonar (see sonar-scan.sh in self-service-portal). -->
+    <jacoco.version>0.8.13</jacoco.version>
+    <sonar-maven-plugin.version>5.9.0.7382</sonar-maven-plugin.version>
+    <sonar.projectKey>${project.artifactId}</sonar.projectKey>
+    <sonar.projectName>${project.artifactId}</sonar.projectName>
+    <sonar.coverage.jacoco.xmlReportPaths>${project.build.directory}/site/jacoco/jacoco.xml</sonar.coverage.jacoco.xmlReportPaths>
+    <sonar.coverage.exclusions>**/*Application.java</sonar.coverage.exclusions>
   </properties>
 
   <dependencies>
@@ -60,10 +67,47 @@
 
   <build>
     <finalName>request-service</finalName>
+    <pluginManagement>
+      <plugins>
+        <plugin>
+          <groupId>org.sonarsource.scanner.maven</groupId>
+          <artifactId>sonar-maven-plugin</artifactId>
+          <version>${sonar-maven-plugin.version}</version>
+        </plugin>
+      </plugins>
+    </pluginManagement>
     <plugins>
       <plugin>
         <groupId>org.springframework.boot</groupId>
         <artifactId>spring-boot-maven-plugin</artifactId>
+        <executions>
+          <execution>
+            <!-- Version and build time for /actuator/info. -->
+            <goals>
+              <goal>build-info</goal>
+            </goals>
+          </execution>
+        </executions>
+      </plugin>
+      <!-- Test coverage report (target/site/jacoco/jacoco.xml) for SonarQube. -->
+      <plugin>
+        <groupId>org.jacoco</groupId>
+        <artifactId>jacoco-maven-plugin</artifactId>
+        <version>${jacoco.version}</version>
+        <executions>
+          <execution>
+            <goals>
+              <goal>prepare-agent</goal>
+            </goals>
+          </execution>
+          <execution>
+            <id>report</id>
+            <phase>verify</phase>
+            <goals>
+              <goal>report</goal>
+            </goals>
+          </execution>
+        </executions>
       </plugin>
     </plugins>
   </build>

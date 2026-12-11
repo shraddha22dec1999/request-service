@@ -3,7 +3,11 @@
 Access requests, the L1/L2 approval chain, delegation, cancel and escalation. Hands approved requests to provisioning. Part of the self service portal. Runs on port 8082.
 
 The UI never calls this service directly: every call comes through the BFF
-(`self-service-portal`). It calls the catalogue, provisioning and audit services, and writes audit entries and notifications, all through the BFF (`BFF_URL`).
+(`self-service-portal`). It reads the catalogue and audit services through the BFF (`BFF_URL`). Everything else is a Kafka event
+(`KAFKA_BOOTSTRAP_SERVERS`, default `localhost:9092`): audit entries, notifications, and the hand-over to
+provisioning. After the last approval the request is `PROVISIONING` until provisioning-service reports
+back on `portal.provisioning.completed`; then it is `ACTIVE` or `FAILED` (a successful retry of a failed
+job makes it `ACTIVE`). Requests still provisioning after 2 minutes get the hand-over sent again.
 
 ## Build and run
 
