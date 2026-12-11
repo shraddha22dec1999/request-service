@@ -13,6 +13,10 @@ spring:
     open-in-view: false
   kafka:
     bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    listener:
+      auto-startup: ${KAFKA_ENABLED:true}
+    admin:
+      auto-create: ${KAFKA_ENABLED:true}
     producer:
       acks: all
       properties:
@@ -23,6 +27,8 @@ spring:
       group-id: ${spring.application.name}
       auto-offset-reset: earliest
 portal:
+  kafka:
+    enabled: ${KAFKA_ENABLED:true}
   # Every call to another portal service goes through the BFF (self-service-portal gateway).
   bff:
     url: ${BFF_URL:http://localhost:8080}
