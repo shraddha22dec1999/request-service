@@ -1,5 +1,5 @@
 server:
-  port: 8082
+  port: ${PORT:8082}
 spring:
   application:
     name: request-service
@@ -13,6 +13,10 @@ spring:
     open-in-view: false
   kafka:
     bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    listener:
+      auto-startup: ${KAFKA_LISTENER_ENABLED:true}
+    admin:
+      auto-create: ${KAFKA_ADMIN_AUTO_CREATE:true}
     producer:
       acks: all
       properties:
@@ -23,6 +27,10 @@ spring:
       group-id: ${spring.application.name}
       auto-offset-reset: earliest
 portal:
+  kafka:
+    enabled: ${KAFKA_ENABLED:true}
+  service-access:
+    require-token: ${PORTAL_SERVICE_ACCESS_REQUIRE_TOKEN:false}
   # Every call to another portal service goes through the BFF (self-service-portal gateway).
   bff:
     url: ${BFF_URL:http://localhost:8080}
@@ -43,7 +51,7 @@ management:
       # /actuator/health/liveness and /actuator/health/readiness (used by the Compose healthcheck).
       probes:
         enabled: true
-      show-details: always
+      show-details: ${MANAGEMENT_ENDPOINT_HEALTH_SHOW_DETAILS:always}
   info:
     java:
       enabled: true
