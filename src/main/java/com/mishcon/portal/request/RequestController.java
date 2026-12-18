@@ -5,7 +5,9 @@ import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Size;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.util.List;
 import java.util.Map;
 import org.springframework.http.HttpStatus;
@@ -33,7 +35,20 @@ public class RequestController {
             @Min(0) @Max(30) int days,
             /** Only for OPA configuration changes. Example: catalogs/iam_catalogue/visible_to */
             String opaPath,
-            Object opaValue) {}
+            Object opaValue,
+            /** Only for "Onboard a joiner" and "Offboard a leaver". */
+            @Valid PersonInput person) {}
+
+    /**
+     * A joiner: name, title, team and start date (the portal id is generated).
+     * A leaver: id and last working day.
+     */
+    public record PersonInput(
+            @Size(max = 80) String id,
+            @Size(max = 80) String name,
+            @Size(max = 80) String title,
+            @Size(max = 80) String team,
+            LocalDate date) {}
 
     public record DecisionRequest(@NotNull ApprovalStep.Decision decision, String comment) {}
 
@@ -44,10 +59,20 @@ public class RequestController {
     public record StepView(String level, List<String> assignees, String delegatedFrom, String decision,
                            String decidedBy, Instant decidedAt, String comment, String note, boolean current) {}
 
+    /** action is JOIN or LEAVE. */
+    public record PersonView(String action, String id, String name, String title, String team, LocalDate date,
+                             List<String> managers) {
+        static PersonView of(AccessRequest r) {
+            return r.isLifecycle() ? new PersonView(r.personAction, r.personId, r.personName, r.personTitle, r.personTeam,
+                    r.effectiveDate, RequestService.csv(r.personManagers)) : null;
+        }
+    }
+
     public record RequestView(String id, String catalogueId, String catalogueName, String capability, String risk,
                               String option, String requester,
                               String backupOwner, String justification, boolean permanent, int months, int days,
-                              String status, Instant createdAt, Instant decidedAt, String opaPath, List<StepView> steps) {
+                              String status, Instant createdAt, Instant decidedAt, String opaPath, List<StepView> steps,
+                              PersonView person) {
         static RequestView of(AccessRequest r) {
             ApprovalStep cur = r.current();
             List<StepView> steps = r.steps.stream().map(s -> new StepView(s.level, RequestService.csv(s.assignees),
@@ -56,7 +81,7 @@ public class RequestController {
             return new RequestView(r.id(), r.catalogueId, r.catalogueName, r.capability, r.risk, r.optionName,
                     r.requester, r.backupOwner,
                     r.justification, r.permanent, r.months, r.days, r.status.name(), r.createdAt, r.decidedAt,
-                    r.opaPath, steps);
+                    r.opaPath, steps, PersonView.of(r));
         }
     }
 
