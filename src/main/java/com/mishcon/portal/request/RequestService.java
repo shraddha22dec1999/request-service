@@ -5,11 +5,13 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mishcon.portal.common.ApiException;
 import com.mishcon.portal.common.EventPublisher;
 import com.mishcon.portal.common.OpaClient;
+import com.mishcon.portal.common.events.PersonChange;
 import com.mishcon.portal.common.events.ProvisioningCompleted;
 import com.mishcon.portal.common.events.ProvisioningRequested;
 import com.mishcon.portal.common.events.Topics;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -45,10 +47,12 @@ public class RequestService {
     private final Clients clients;
     private final ObjectMapper json;
     private final Set<String> superAdmins;
+    private final Lifecycle lifecycle;
 
     public RequestService(RequestRepository repo, OpaClient opa, EventPublisher events, Clients clients,
-                          ObjectMapper json, @Value("${portal.super-admins:}") String superAdmins) {
+                          ObjectMapper json, @Value("${portal.super-admins:}") String superAdmins, Lifecycle lifecycle) {
         this.repo = repo;
+        this.lifecycle = lifecycle;
         this.opa = opa;
         this.events = events;
         this.clients = clients;
@@ -69,7 +73,11 @@ public class RequestService {
         if (!cap.options().contains(in.option())) {
             throw ApiException.badRequest("BAD_OPTION", "Unknown option " + in.option());
         }
-        if (!in.permanent() && in.months() == 0 && in.days() == 0) {
+        String action = Lifecycle.actionFor(in.capability());
+        if (action == null && in.person() != null) {
+            throw ApiException.badRequest("BAD_PERSON", "Person details are only for joiner and leaver requests");
+        }
+        if (action == null && !in.permanent() && in.months() == 0 && in.days() == 0) {
             throw ApiException.badRequest("BAD_DURATION", "Choose at least 1 day or 1 month, or permanent access");
         }
 
@@ -77,6 +85,9 @@ public class RequestService {
                 in.justification(), in.permanent(), in.months(), in.days());
         r.catalogueName = cat.catalogue().name();
         r.risk = cap.risk();
+        if (action != null) {
+            lifecycle.apply(r, action, in.person(), user);
+        }
         if (in.opaPath() != null && !in.opaPath().isBlank()) {
             if (in.opaValue() == null) {
                 throw ApiException.badRequest("BAD_OPA_VALUE", "opaValue is required with opaPath");
@@ -99,7 +110,7 @@ public class RequestService {
         }
         r = repo.saveAndFlush(r);
 
-        events.audit(user, "request.created", r.id(), "Requested " + r.capability + ": " + r.optionName
+        events.audit(user, "request.created", r.id(), "Requested " + r.capability + ": " + describe(r)
                 + ", backup owner " + r.backupOwner);
         notifyCurrent(r, "Approval needed");
         return r;
@@ -150,7 +161,14 @@ public class RequestService {
             events.notify(r.requester, "Request rejected", r.id() + " was rejected by " + user + ". " + (comment == null ? "" : comment));
         } else if (r.current() == null) {
             r.decidedAt = Instant.now();
-            provision(r);
+            if (r.effectiveDate != null && r.effectiveDate.isAfter(lifecycle.today())) {
+                r.status = AccessRequest.Status.SCHEDULED;
+                events.audit("system", "request.scheduled", r.id(), "Approved. Runs on " + r.effectiveDate);
+                events.notify(r.requester, "Request scheduled", r.id() + " (" + describe(r) + ") is approved and runs on "
+                        + r.effectiveDate + ".");
+            } else {
+                provision(r);
+            }
         } else {
             notifyCurrent(r, "Approval needed");
         }
@@ -179,7 +197,10 @@ public class RequestService {
 
     @Transactional
     public AccessRequest cancel(String id, String user) {
-        AccessRequest r = pending(id);
+        AccessRequest r = find(id);
+        if (r.status != AccessRequest.Status.SCHEDULED) {
+            r = pending(id);
+        }
         if (!r.requester.equals(user)) {
             throw ApiException.forbidden("Only the requester can cancel a request");
         }
@@ -204,14 +225,33 @@ public class RequestService {
                 throw new IllegalStateException(e);
             }
         }
+        PersonChange person = r.isLifecycle() ? new PersonChange(PersonChange.Action.valueOf(r.personAction), r.personId,
+                r.personName, r.personTitle, r.personTeam, r.effectiveDate) : null;
         return new ProvisioningRequested(EventPublisher.newId(), Instant.now(), r.id(), r.catalogueId, r.capability,
-                r.optionName, r.requester, r.permanent, r.months, r.days, r.opaPath, opaValue);
+                r.optionName, r.requester, r.permanent, r.months, r.days, r.opaPath, opaValue, person);
     }
 
     /**
-     * Applies a provisioning outcome. SUCCEEDED makes the request ACTIVE (also after a successful
-     * retry of a failed job); FAILED marks a waiting request FAILED. Stale or repeated events are
-     * ignored. A revocation does not change the request status.
+     * Every minute: start the joiner and leaver requests whose date has come. Approved requests
+     * with a future date wait in SCHEDULED until then.
+     */
+    @Scheduled(fixedDelay = 60_000, initialDelay = 30_000)
+    @Transactional
+    public void startDue() {
+        LocalDate today = lifecycle.today();
+        for (AccessRequest r : repo.findByStatusOrderBySeqDesc(AccessRequest.Status.SCHEDULED)) {
+            if (r.effectiveDate == null || !r.effectiveDate.isAfter(today)) {
+                events.audit("system", "request.started", r.id(), "Effective date " + r.effectiveDate + " reached");
+                provision(r);
+                repo.save(r);
+            }
+        }
+    }
+
+    /**
+     * Applies a provisioning outcome. SUCCEEDED makes the request ACTIVE, or COMPLETED for a joiner
+     * or leaver (also after a successful retry of a failed job); FAILED marks a waiting request
+     * FAILED; REVOKED marks active access REVOKED. Stale or repeated events are ignored.
      */
     @Transactional
     public void onProvisioningCompleted(ProvisioningCompleted e) {
@@ -225,7 +265,10 @@ public class RequestService {
         switch (e.status()) {
             case SUCCEEDED -> {
                 if (before == AccessRequest.Status.PROVISIONING || before == AccessRequest.Status.FAILED) {
-                    r.status = AccessRequest.Status.ACTIVE;
+                    r.status = r.isLifecycle() ? AccessRequest.Status.COMPLETED : AccessRequest.Status.ACTIVE;
+                    if (r.isLifecycle()) {
+                        completeLifecycle(r);
+                    }
                 }
             }
             case FAILED -> {
@@ -233,12 +276,61 @@ public class RequestService {
                     r.status = AccessRequest.Status.FAILED;
                 }
             }
-            case REVOKED -> { }
+            case REVOKED -> {
+                // Only ordinary access becomes REVOKED. A joiner whose baseline is revoked stays COMPLETED.
+                if (before == AccessRequest.Status.ACTIVE) {
+                    r.status = AccessRequest.Status.REVOKED;
+                }
+            }
         }
         if (r.status != before) {
             repo.save(r);
             log.info("{} is now {} (provisioning job {} {})", r.id(), r.status, e.jobId(), e.status());
         }
+    }
+
+    /** A joiner has been set up, or a leaver has been offboarded. Tidy up and tell the people concerned. */
+    private void completeLifecycle(AccessRequest r) {
+        String who = r.personName + " (" + r.personId + ")";
+        if ("JOIN".equals(r.personAction)) {
+            events.audit("system", "person.joined", r.id(), who + " joined " + r.personTeam + " as " + r.personTitle);
+            events.notify(r.requester, "Joiner onboarded", who + " is set up: accounts and mailbox, baseline groups and MFA."
+                    + " They can now sign in to the portal.");
+            events.notify(r.personId, "Welcome", "Welcome to the team, " + r.personName + ". Your accounts, mailbox,"
+                    + " baseline groups and MFA are ready.");
+            return;
+        }
+        // Their open requests are cancelled.
+        int cancelled = 0;
+        for (AccessRequest o : repo.findAllByOrderBySeqDesc()) {
+            if (o.requester.equals(r.personId) && (o.status == AccessRequest.Status.PENDING_APPROVAL
+                    || o.status == AccessRequest.Status.SCHEDULED)) {
+                o.status = AccessRequest.Status.CANCELLED;
+                o.decidedAt = Instant.now();
+                events.audit("system", "request.cancelled", o.id(), "Cancelled: " + r.personId + " has left (" + r.id() + ")");
+                repo.save(o);
+                cancelled++;
+            }
+        }
+        // Approvals delegated to them go back to the normal approvers.
+        for (AccessRequest o : repo.findByStatusOrderBySeqDesc(AccessRequest.Status.PENDING_APPROVAL)) {
+            ApprovalStep s = o.current();
+            if (s != null && s.delegatedFrom != null && csv(s.assignees).contains(r.personId)) {
+                s.delegatedFrom = null;
+                s.note = "Delegation to " + r.personId + " ended: they have left";
+                repo.save(o);
+            }
+        }
+        // Approvals waiting for them move to the next approver (OPA no longer lists leavers).
+        int moved = rerouteNow();
+        events.audit("system", "person.left", r.id(), who + " left on " + r.effectiveDate + ". Access revoked, "
+                + cancelled + " open request(s) cancelled, " + moved + " approval(s) moved");
+        String body = who + " has been offboarded (last working day " + r.effectiveDate + "). All access is revoked, "
+                + cancelled + " open request(s) cancelled and their approvals moved on. They can no longer sign in.";
+        Set<String> tell = new LinkedHashSet<>(csv(r.personManagers));
+        tell.add(r.requester);
+        tell.remove(r.personId);
+        tell.forEach(m -> events.notify(m, "Leaver offboarded", body));
     }
 
     /**
@@ -335,7 +427,7 @@ public class RequestService {
             if (!now.isEmpty() && !new LinkedHashSet<>(now).equals(new LinkedHashSet<>(csv(s.assignees)))) {
                 String before = s.assignees;
                 s.assignees = String.join(",", now);
-                s.note = "Moved from " + before + " to " + s.assignees + " (approver availability changed)";
+                s.note = "Moved from " + before + " to " + s.assignees + " (approver away or has left)";
                 moved++;
                 events.audit("system", "request.escalated", r.id(), s.level + " moved from " + before + " to " + s.assignees);
                 notifyCurrent(r, "Approval needed (escalated)");
@@ -361,8 +453,14 @@ public class RequestService {
     private void notifyCurrent(AccessRequest r, String subject) {
         ApprovalStep s = r.current();
         if (s != null) {
-            csv(s.assignees).forEach(a -> events.notify(a, subject, r.id() + ": " + r.capability + " (" + r.optionName + ") for " + r.requester));
+            csv(s.assignees).forEach(a -> events.notify(a, subject, r.id() + ": " + r.capability + " (" + describe(r) + ") for " + r.requester));
         }
+    }
+
+    /** The option, or for joiners and leavers the person and date. */
+    static String describe(AccessRequest r) {
+        if (!r.isLifecycle()) return r.optionName;
+        return r.personName + ", " + ("JOIN".equals(r.personAction) ? "starts " : "last day ") + r.effectiveDate;
     }
 
     static List<String> csv(String s) {

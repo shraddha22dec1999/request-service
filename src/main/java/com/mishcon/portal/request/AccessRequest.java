@@ -2,13 +2,19 @@ package com.mishcon.portal.request;
 
 import jakarta.persistence.*;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
 
 @Entity
 @Table(name = "access_requests")
 public class AccessRequest {
-    public enum Status { PENDING_APPROVAL, PROVISIONING, ACTIVE, REJECTED, CANCELLED, FAILED }
+    /**
+     * SCHEDULED: approved, waiting for its effective date (joiners and leavers).
+     * COMPLETED: a joiner or leaver change that has been carried out.
+     * REVOKED: access that was granted and has been taken away (it expired, or the person left).
+     */
+    public enum Status { PENDING_APPROVAL, SCHEDULED, PROVISIONING, ACTIVE, COMPLETED, REVOKED, REJECTED, CANCELLED, FAILED }
 
     /** The database number. The visible id is REQ-(1000 + seq). */
     @Id
@@ -36,6 +42,20 @@ public class AccessRequest {
     String opaPath;
     @Column(length = 4000)
     String opaValueJson;
+
+    // ---- joiner and leaver requests only -------------------------------------------
+    /** JOIN or LEAVE. Null for ordinary access requests. */
+    String personAction;
+    /** The joiner's new portal id, or the leaver's id. */
+    String personId;
+    String personName;
+    String personTitle;
+    /** The joiner's team id, or the leaver's teams (comma separated). */
+    String personTeam;
+    /** Start date for a joiner, last working day for a leaver. The change runs on this date. */
+    LocalDate effectiveDate;
+    /** The leaver's L1 managers when the request was raised (comma separated). They are told when it is done. */
+    String personManagers;
 
     @OneToMany(mappedBy = "request", cascade = CascadeType.ALL, orphanRemoval = true, fetch = FetchType.EAGER)
     @OrderBy("position ASC")
@@ -66,6 +86,10 @@ public class AccessRequest {
         } catch (NumberFormatException e) {
             return -1;
         }
+    }
+
+    boolean isLifecycle() {
+        return personAction != null;
     }
 
     /** First step without a decision, or null when all are decided. */
