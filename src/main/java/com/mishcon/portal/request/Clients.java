@@ -20,7 +20,9 @@ class Clients {
 
     record CapabilityView(String name, String risk, List<String> options) {}
 
-    record CatalogueDetail(CatalogueView catalogue, List<CapabilityView> capabilities) {}
+    record IntegrationLinks(String cmdbCiId, String cmdbUrl, String freshserviceServiceItemId, String freshserviceUrl) {}
+
+    record CatalogueDetail(CatalogueView catalogue, List<CapabilityView> capabilities, IntegrationLinks integrationLinks) {}
 
     CatalogueDetail catalogue(String id) {
         return bff.get().uri("/api/v1/catalogues/internal/{id}", id).retrieve().body(CatalogueDetail.class);

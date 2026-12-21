@@ -5,7 +5,9 @@ import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Size;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.util.List;
 import java.util.Map;
 import org.springframework.http.HttpStatus;
@@ -33,7 +35,12 @@ public class RequestController {
             @Min(0) @Max(30) int days,
             /** Only for OPA configuration changes. Example: catalogs/iam_catalogue/visible_to */
             String opaPath,
-            Object opaValue) {}
+            Object opaValue,
+            @Size(max = 128) String directoryGroupName,
+            @Size(max = 1000) String directoryGroupDescription,
+            @Size(max = 256) String directoryTargetUser,
+            @Size(max = 50) List<@NotBlank @Size(max = 128) String> directoryRequiredKts,
+            LocalDate lastWorkingDay) {}
 
     public record DecisionRequest(@NotNull ApprovalStep.Decision decision, String comment) {}
 
@@ -47,7 +54,10 @@ public class RequestController {
     public record RequestView(String id, String catalogueId, String catalogueName, String capability, String risk,
                               String option, String requester,
                               String backupOwner, String justification, boolean permanent, int months, int days,
-                              String status, Instant createdAt, Instant decidedAt, String opaPath, List<StepView> steps) {
+                              String status, Instant createdAt, Instant decidedAt, Instant expiresAt, String opaPath,
+                              String cmdbCiId, String cmdbUrl, String freshserviceServiceItemId, String freshserviceUrl,
+                              String directoryGroupName, String directoryGroupDescription, String directoryTargetUser,
+                              List<String> directoryRequiredKts, LocalDate lastWorkingDay, List<StepView> steps) {
         static RequestView of(AccessRequest r) {
             ApprovalStep cur = r.current();
             List<StepView> steps = r.steps.stream().map(s -> new StepView(s.level, RequestService.csv(s.assignees),
@@ -56,7 +66,11 @@ public class RequestController {
             return new RequestView(r.id(), r.catalogueId, r.catalogueName, r.capability, r.risk, r.optionName,
                     r.requester, r.backupOwner,
                     r.justification, r.permanent, r.months, r.days, r.status.name(), r.createdAt, r.decidedAt,
-                    r.opaPath, steps);
+                    r.expiresAt, r.opaPath, r.cmdbCiId, r.cmdbUrl, r.freshserviceServiceItemId, r.freshserviceUrl,
+                    r.directoryGroupName, r.directoryGroupDescription, r.directoryTargetUser,
+                    r.directoryRequiredKts == null || r.directoryRequiredKts.isBlank()
+                            ? List.of() : List.of(r.directoryRequiredKts.split("\\R")),
+                    r.lastWorkingDay, steps);
         }
     }
 
