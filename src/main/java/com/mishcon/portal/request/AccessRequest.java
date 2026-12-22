@@ -34,6 +34,13 @@ public class AccessRequest {
     boolean permanent;
     int months;
     int days;
+    Instant expiresAt;
+    String cmdbCiId;
+    @Column(length = 500)
+    String cmdbUrl;
+    String freshserviceServiceItemId;
+    @Column(length = 500)
+    String freshserviceUrl;
     @Enumerated(EnumType.STRING)
     Status status = Status.PENDING_APPROVAL;
     Instant createdAt = Instant.now();
@@ -42,6 +49,13 @@ public class AccessRequest {
     String opaPath;
     @Column(length = 4000)
     String opaValueJson;
+    String directoryGroupName;
+    @Column(length = 1000)
+    String directoryGroupDescription;
+    String directoryTargetUser;
+    @Column(length = 4000)
+    String directoryRequiredKts;
+    LocalDate lastWorkingDay;
 
     // ---- joiner and leaver requests only -------------------------------------------
     /** JOIN or LEAVE. Null for ordinary access requests. */
@@ -64,7 +78,8 @@ public class AccessRequest {
     protected AccessRequest() {}
 
     AccessRequest(String catalogueId, String capability, String optionName, String requester, String backupOwner,
-                  String justification, boolean permanent, int months, int days) {
+                  String justification, boolean permanent, int months, int days, String directoryGroupName,
+                  String directoryGroupDescription, String directoryTargetUser, List<String> directoryRequiredKts) {
         this.catalogueId = catalogueId;
         this.capability = capability;
         this.optionName = optionName;
@@ -74,6 +89,10 @@ public class AccessRequest {
         this.permanent = permanent;
         this.months = months;
         this.days = days;
+        this.directoryGroupName = directoryGroupName;
+        this.directoryGroupDescription = directoryGroupDescription;
+        this.directoryTargetUser = directoryTargetUser;
+        this.directoryRequiredKts = directoryRequiredKts == null ? "" : String.join("\n", directoryRequiredKts);
     }
 
     String id() {

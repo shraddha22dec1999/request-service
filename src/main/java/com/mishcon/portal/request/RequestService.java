@@ -12,9 +12,12 @@ import com.mishcon.portal.common.events.Topics;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.Locale;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -40,6 +43,8 @@ public class RequestService {
     private static final Logger log = LoggerFactory.getLogger(RequestService.class);
     /** How long a request may wait in PROVISIONING before the hand-over event is sent again. */
     static final Duration PROVISIONING_RESEND_AFTER = Duration.ofMinutes(2);
+    private static final List<AccessRequest.Status> DUPLICATE_REQUEST_STATUSES = List.of(
+            AccessRequest.Status.PENDING_APPROVAL, AccessRequest.Status.PROVISIONING, AccessRequest.Status.ACTIVE);
 
     private final RequestRepository repo;
     private final OpaClient opa;
@@ -65,7 +70,9 @@ public class RequestService {
 
     @Transactional
     public AccessRequest create(RequestController.CreateRequest in, String user) {
-        opa.require(Map.of("action", "request", "user", user, "backup_owner", in.backupOwner()));
+        validateBackupOwner(user, in.backupOwner());
+        opa.require(Map.of("action", "request", "user", user, "backup_owner", in.backupOwner(),
+                "catalog", in.catalogueId()));
 
         Clients.CatalogueDetail cat = loadCatalogue(in.catalogueId());
         Clients.CapabilityView cap = cat.capabilities().stream().filter(c -> c.name().equals(in.capability()))
@@ -77,16 +84,29 @@ public class RequestService {
         if (action == null && in.person() != null) {
             throw ApiException.badRequest("BAD_PERSON", "Person details are only for joiner and leaver requests");
         }
-        if (action == null && !in.permanent() && in.months() == 0 && in.days() == 0) {
+        boolean journey = isJourney(in.capability());
+        if (action == null && !journey && !in.permanent() && in.months() == 0 && in.days() == 0) {
             throw ApiException.badRequest("BAD_DURATION", "Choose at least 1 day or 1 month, or permanent access");
         }
+        validateDirectoryRequest(in);
 
         AccessRequest r = new AccessRequest(in.catalogueId(), in.capability(), in.option(), user, in.backupOwner(),
-                in.justification(), in.permanent(), in.months(), in.days());
+                in.justification(), in.permanent(), in.months(), in.days(), in.directoryGroupName(),
+                in.directoryGroupDescription(), in.directoryTargetUser(), in.directoryRequiredKts());
         r.catalogueName = cat.catalogue().name();
         r.risk = cap.risk();
         if (action != null) {
             lifecycle.apply(r, action, in.person(), user);
+        }
+        r.lastWorkingDay = in.lastWorkingDay();
+        if (journey && in.capability().equalsIgnoreCase("Leaver journey")) {
+            r.expiresAt = in.lastWorkingDay().atStartOfDay(ZoneOffset.UTC).toInstant();
+        }
+        if (cat.integrationLinks() != null) {
+            r.cmdbCiId = cat.integrationLinks().cmdbCiId();
+            r.cmdbUrl = cat.integrationLinks().cmdbUrl();
+            r.freshserviceServiceItemId = cat.integrationLinks().freshserviceServiceItemId();
+            r.freshserviceUrl = cat.integrationLinks().freshserviceUrl();
         }
         if (in.opaPath() != null && !in.opaPath().isBlank()) {
             if (in.opaValue() == null) {
@@ -99,6 +119,7 @@ public class RequestService {
                 throw ApiException.badRequest("BAD_OPA_VALUE", "opaValue is not valid JSON");
             }
         }
+        rejectDuplicateRequest(r);
 
         List<String> l1 = approversFor(user, "L1", cat.catalogue().l1());
         List<String> l2 = approversFor(user, "L2", cat.catalogue().l2());
@@ -111,7 +132,7 @@ public class RequestService {
         r = repo.saveAndFlush(r);
 
         events.audit(user, "request.created", r.id(), "Requested " + r.capability + ": " + describe(r)
-                + ", backup owner " + r.backupOwner);
+                + ", backup owner " + r.backupOwner + "; status " + r.status);
         notifyCurrent(r, "Approval needed");
         return r;
     }
@@ -119,6 +140,123 @@ public class RequestService {
     private List<String> approversFor(String requester, String level, String catalogueFallback) {
         List<String> a = opa.decide(Map.of("action", "approvers", "requester", requester, "step", level, "user", requester)).approvers();
         return a.isEmpty() ? List.of(catalogueFallback) : a;
+    }
+
+    static void validateBackupOwner(String user, String backupOwner) {
+        if (user.equalsIgnoreCase(backupOwner)) {
+            throw ApiException.badRequest("INVALID_BACKUP_OWNER", "Backup owner must be someone other than the requester");
+        }
+    }
+
+    private void rejectDuplicateRequest(AccessRequest candidate) {
+        Instant now = Instant.now();
+        boolean duplicate = repo.findByRequesterAndCatalogueIdAndCapabilityAndOptionNameAndStatusIn(
+                        candidate.requester, candidate.catalogueId, candidate.capability, candidate.optionName,
+                        DUPLICATE_REQUEST_STATUSES)
+                .stream()
+                .anyMatch(existing -> isOpen(existing, now) && sameRequestTarget(existing, candidate));
+        if (duplicate) {
+            throw ApiException.conflict("DUPLICATE_REQUEST",
+                    "An open or active request for the same access already exists.");
+        }
+    }
+
+    private static boolean isOpen(AccessRequest request, Instant now) {
+        return switch (request.status) {
+            case PENDING_APPROVAL, PROVISIONING -> true;
+            case ACTIVE -> request.expiresAt == null || request.expiresAt.isAfter(now);
+            default -> false;
+        };
+    }
+
+    private static boolean sameRequestTarget(AccessRequest existing, AccessRequest candidate) {
+        return Objects.equals(existing.opaPath, candidate.opaPath)
+                && Objects.equals(existing.opaValueJson, candidate.opaValueJson)
+                && targetKey(existing.directoryGroupName).equals(targetKey(candidate.directoryGroupName))
+                && targetKey(existing.directoryTargetUser).equals(targetKey(candidate.directoryTargetUser));
+    }
+
+    private static String targetKey(String value) {
+        return value == null ? "" : value.trim().toLowerCase(Locale.ROOT);
+    }
+
+    static void validateDirectoryRequest(RequestController.CreateRequest in) {
+        boolean joiner = in.capability().equalsIgnoreCase("Joiner journey");
+        boolean leaver = in.capability().equalsIgnoreCase("Leaver journey");
+        boolean lifecycle = joiner || leaver;
+        boolean createGroup = in.capability().equalsIgnoreCase("Create an AD group")
+                && !in.option().equalsIgnoreCase("Change group owner");
+        boolean changeOwner = in.capability().equalsIgnoreCase("Create an AD group")
+                && in.option().equalsIgnoreCase("Change group owner");
+        boolean membership = in.capability().equalsIgnoreCase("Add member to AD group");
+        boolean removeMember = membership && in.option().equalsIgnoreCase("Remove a member");
+        boolean limitedMember = membership && in.option().equalsIgnoreCase("Add a member for a limited time");
+        if (lifecycle) {
+            if (joiner && (!in.permanent() || in.lastWorkingDay() != null)) {
+                throw ApiException.badRequest("BAD_JOINER_REQUEST",
+                        "A joiner journey is a permanent request for the signed-in employee");
+            }
+            if (leaver && (in.permanent() || in.lastWorkingDay() == null
+                    || in.months() != 0 || in.days() != 0)) {
+                throw ApiException.badRequest("BAD_LEAVER_REQUEST",
+                        "A leaver journey requires a last working day and no duration");
+            }
+            if (leaver && in.lastWorkingDay().isBefore(LocalDate.now(ZoneOffset.UTC))) {
+                throw ApiException.badRequest("BAD_LAST_WORKING_DAY",
+                        "Last working day cannot be in the past");
+            }
+            if (in.directoryGroupName() != null && !in.directoryGroupName().isBlank()
+                    || in.directoryGroupDescription() != null && !in.directoryGroupDescription().isBlank()
+                    || in.directoryRequiredKts() != null && !in.directoryRequiredKts().isEmpty()) {
+                throw ApiException.badRequest("BAD_DIRECTORY_REQUEST",
+                        "Group details are not valid for a people lifecycle journey");
+            }
+            return;
+        }
+        if (createGroup) {
+            if (in.directoryGroupName() == null || in.directoryGroupName().isBlank()
+                    || in.directoryGroupDescription() == null || in.directoryGroupDescription().isBlank()) {
+                throw ApiException.badRequest("DIRECTORY_DETAILS_REQUIRED", "Group name and description are required");
+            }
+            if (!in.permanent() || in.months() != 0 || in.days() != 0) {
+                throw ApiException.badRequest("BAD_DURATION", "Directory groups do not expire");
+            }
+            if (in.directoryTargetUser() != null && !in.directoryTargetUser().isBlank()) {
+                throw ApiException.badRequest("BAD_DIRECTORY_REQUEST", "A target user is not valid for group creation");
+            }
+            return;
+        }
+        if (membership || changeOwner) {
+            if (in.directoryGroupName() == null || in.directoryGroupName().isBlank()
+                    || in.directoryTargetUser() == null || in.directoryTargetUser().isBlank()) {
+                throw ApiException.badRequest("DIRECTORY_DETAILS_REQUIRED", "Group name and target username are required");
+            }
+            if ((changeOwner || removeMember) && (!in.permanent() || in.months() != 0 || in.days() != 0)) {
+                throw ApiException.badRequest("BAD_DURATION", "This directory action does not have an expiry");
+            }
+            if (limitedMember && in.permanent()) {
+                throw ApiException.badRequest("BAD_DURATION", "Limited-time membership must have an expiry");
+            }
+            if (in.directoryGroupDescription() != null && !in.directoryGroupDescription().isBlank()
+                    || in.directoryRequiredKts() != null && !in.directoryRequiredKts().isEmpty()) {
+                throw ApiException.badRequest("BAD_DIRECTORY_REQUEST", "Group creation details are not valid for this action");
+            }
+            return;
+        }
+        if (hasDirectoryDetails(in)) {
+            throw ApiException.badRequest("BAD_DIRECTORY_REQUEST", "Directory details are only valid for directory requests");
+        }
+    }
+
+    private static boolean hasDirectoryDetails(RequestController.CreateRequest in) {
+        return in.directoryGroupName() != null && !in.directoryGroupName().isBlank()
+                || in.directoryGroupDescription() != null && !in.directoryGroupDescription().isBlank()
+                || in.directoryTargetUser() != null && !in.directoryTargetUser().isBlank()
+                || in.directoryRequiredKts() != null && !in.directoryRequiredKts().isEmpty();
+    }
+
+    private static boolean isJourney(String capability) {
+        return capability.equalsIgnoreCase("Joiner journey") || capability.equalsIgnoreCase("Leaver journey");
     }
 
     private Clients.CatalogueDetail loadCatalogue(String id) {
@@ -154,10 +292,14 @@ public class RequestService {
         step.comment = comment;
         events.audit(user, "request." + decision.name().toLowerCase(), r.id(),
                 step.level + " " + decision.name().toLowerCase() + (comment == null || comment.isBlank() ? "" : ": " + comment));
+        events.resolveApproval(user, r.id());
 
         if (decision == ApprovalStep.Decision.REJECTED) {
+            AccessRequest.Status before = r.status;
             r.status = AccessRequest.Status.REJECTED;
             r.decidedAt = Instant.now();
+            events.audit(user, "request.status_changed", r.id(),
+                    "Request status changed from " + before + " to " + r.status + ".");
             events.notify(r.requester, "Request rejected", r.id() + " was rejected by " + user + ". " + (comment == null ? "" : comment));
         } else if (r.current() == null) {
             r.decidedAt = Instant.now();
@@ -191,7 +333,8 @@ public class RequestService {
         step.delegatedFrom = user;
         step.assignees = to;
         events.audit(user, "request.delegated", r.id(), step.level + " delegated to " + to);
-        events.notify(to, "Approval delegated to you", user + " delegated " + r.id() + " to you.");
+        events.resolveApproval(user, r.id());
+        events.notifyApproval(to, "Approval delegated to you", user + " delegated " + r.id() + " to you.", r.id());
         return repo.save(r);
     }
 
@@ -204,15 +347,21 @@ public class RequestService {
         if (!r.requester.equals(user)) {
             throw ApiException.forbidden("Only the requester can cancel a request");
         }
+        AccessRequest.Status before = r.status;
         r.status = AccessRequest.Status.CANCELLED;
         r.decidedAt = Instant.now();
         events.audit(user, "request.cancelled", r.id(), "Cancelled by the requester");
+        events.audit(user, "request.status_changed", r.id(),
+                "Request status changed from " + before + " to " + r.status + ".");
         return repo.save(r);
     }
 
     /** Marks the request PROVISIONING and asks provisioning-service, after the commit, to grant it. */
     private void provision(AccessRequest r) {
+        AccessRequest.Status before = r.status;
         r.status = AccessRequest.Status.PROVISIONING;
+        events.audit("system", "request.status_changed", r.id(),
+                "Request status changed from " + before + " to " + r.status + ".");
         events.publish(Topics.PROVISIONING_REQUESTED, r.id(), provisioningRequested(r));
     }
 
@@ -228,7 +377,12 @@ public class RequestService {
         PersonChange person = r.isLifecycle() ? new PersonChange(PersonChange.Action.valueOf(r.personAction), r.personId,
                 r.personName, r.personTitle, r.personTeam, r.effectiveDate) : null;
         return new ProvisioningRequested(EventPublisher.newId(), Instant.now(), r.id(), r.catalogueId, r.capability,
-                r.optionName, r.requester, r.permanent, r.months, r.days, r.opaPath, opaValue, person);
+                r.optionName, r.requester, r.permanent, r.months, r.days, r.cmdbCiId,
+                r.freshserviceServiceItemId, r.opaPath, opaValue,
+                r.directoryGroupName, r.directoryGroupDescription, r.directoryTargetUser,
+                r.directoryRequiredKts == null || r.directoryRequiredKts.isBlank()
+                        ? List.of() : List.of(r.directoryRequiredKts.split("\\R")),
+                r.expiresAt, person);
     }
 
     /**
@@ -262,6 +416,7 @@ public class RequestService {
         }
         AccessRequest r = found.get();
         AccessRequest.Status before = r.status;
+        boolean changed = false;
         switch (e.status()) {
             case SUCCEEDED -> {
                 if (before == AccessRequest.Status.PROVISIONING || before == AccessRequest.Status.FAILED) {
@@ -269,23 +424,35 @@ public class RequestService {
                     if (r.isLifecycle()) {
                         completeLifecycle(r);
                     }
+                    changed = true;
+                }
+                if (!java.util.Objects.equals(r.expiresAt, e.expiresAt())) {
+                    r.expiresAt = e.expiresAt();
+                    changed = true;
                 }
             }
             case FAILED -> {
                 if (before == AccessRequest.Status.PROVISIONING) {
                     r.status = AccessRequest.Status.FAILED;
+                    changed = true;
                 }
             }
             case REVOKED -> {
                 // Only ordinary access becomes REVOKED. A joiner whose baseline is revoked stays COMPLETED.
                 if (before == AccessRequest.Status.ACTIVE) {
                     r.status = AccessRequest.Status.REVOKED;
+                    changed = true;
                 }
             }
         }
-        if (r.status != before) {
+        if (changed) {
             repo.save(r);
-            log.info("{} is now {} (provisioning job {} {})", r.id(), r.status, e.jobId(), e.status());
+            if (before != r.status) {
+                events.audit("system", "request.status_changed", r.id(),
+                        "Request status changed from " + before + " to " + r.status + ".");
+            }
+            log.info("{} is now {} with expiry {} (provisioning job {} {})",
+                    r.id(), r.status, r.expiresAt, e.jobId(), e.status());
         }
     }
 
@@ -361,7 +528,8 @@ public class RequestService {
             if (s.decidedBy != null) approvers.add(s.decidedBy);
         });
         opa.require(Map.of("action", "view", "user", user,
-                "request", Map.of("requester", r.requester, "backup_owner", r.backupOwner, "approvers", approvers)));
+                "request", Map.of("requester", r.requester, "backup_owner", r.backupOwner, "approvers", approvers,
+                        "catalogue", r.catalogueId, "capability", r.capability)));
         return r;
     }
 
@@ -453,7 +621,8 @@ public class RequestService {
     private void notifyCurrent(AccessRequest r, String subject) {
         ApprovalStep s = r.current();
         if (s != null) {
-            csv(s.assignees).forEach(a -> events.notify(a, subject, r.id() + ": " + r.capability + " (" + describe(r) + ") for " + r.requester));
+            csv(s.assignees).forEach(a -> events.notifyApproval(a, subject,
+                    r.id() + ": " + r.capability + " (" + describe(r) + ") for " + r.requester, r.id()));
         }
     }
 

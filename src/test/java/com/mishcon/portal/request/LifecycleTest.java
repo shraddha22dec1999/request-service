@@ -42,7 +42,8 @@ class LifecycleTest {
 
     @Test
     void describeShowsThePersonAndDate() {
-        AccessRequest r = new AccessRequest("c", Lifecycle.LEAVER, "Offboard an employee", "u", "b", "j", true, 0, 0);
+        AccessRequest r = new AccessRequest("c", Lifecycle.LEAVER, "Offboard an employee", "u", "b", "j", true, 0, 0,
+                null, null, null, null);
         assertEquals("Offboard an employee", RequestService.describe(r));
         r.personAction = "LEAVE";
         r.personName = "Aman";
