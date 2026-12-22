@@ -32,7 +32,7 @@ class RequestServiceApprovalNotificationTest {
 
     @BeforeEach
     void setUp() {
-        service = new RequestService(repo, opa, events, clients, new ObjectMapper(), "");
+        service = new RequestService(repo, opa, events, clients, new ObjectMapper(), "", "Europe/London");
         request = pendingRequest();
         when(repo.findById(1L)).thenReturn(Optional.of(request));
     }

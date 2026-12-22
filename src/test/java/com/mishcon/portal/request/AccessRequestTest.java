@@ -89,7 +89,7 @@ class AccessRequestTest {
                                                                      String description, String target,
                                                                      List<String> requiredKts) {
         return new RequestController.CreateRequest("iam_catalogue", capability, option, "Justification",
-                "aman", permanent, 0, permanent ? 0 : 30, null, null, group, description, target, requiredKts, null);
+                "aman", permanent, 0, permanent ? 0 : 30, null, null, group, description, target, requiredKts, null, null);
     }
 
     private static RequestController.CreateRequest lifecycleRequest(String capability, boolean permanent,
@@ -97,6 +97,6 @@ class AccessRequestTest {
         return new RequestController.CreateRequest("people_lifecycle_catalogue", capability,
                 capability.equals("Joiner journey") ? "Start joiner onboarding" : "Start leaver offboarding",
                 "Justification", "aman", permanent, 0, 0, null, null, null, null,
-                null, List.of(), lastWorkingDay);
+                null, List.of(), lastWorkingDay, null);
     }
 }

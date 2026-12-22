@@ -12,4 +12,14 @@ public interface RequestRepository extends JpaRepository<AccessRequest, Long> {
             String requester, String catalogueId, String capability, String optionName, List<AccessRequest.Status> statuses);
 
     List<AccessRequest> findAllByOrderBySeqDesc();
+
+    List<AccessRequest> findByRequesterAndCapabilityOrderBySeqDesc(String requester, String capability);
+
+    List<AccessRequest> findByRequesterAndStatusOrderBySeqAsc(String requester, AccessRequest.Status status);
+
+    List<AccessRequest> findByCapabilityInOrderBySeqDesc(List<String> capabilities);
+
+    List<AccessRequest> findByParentRequestIdOrderBySeqAsc(String parentRequestId);
+
+    List<AccessRequest> findByClosedByRequestIdOrderBySeqAsc(String closedByRequestId);
 }

@@ -32,6 +32,9 @@ portal:
     url: ${OPA_URL:http://localhost:8181}
   # The configured platform admin can see every pending request. OPA decides whether they may act on it.
   super-admins: ${SUPER_ADMINS:super_admin_1}
+  # The firm's time zone. A leaver keeps access until the end of their last working day here,
+  # and "today" for the last-working-day check is taken here too.
+  time-zone: ${PORTAL_TIME_ZONE:Europe/London}
   demo-data:
     enabled: ${DEMO_DATA_ENABLED:false}
 management:

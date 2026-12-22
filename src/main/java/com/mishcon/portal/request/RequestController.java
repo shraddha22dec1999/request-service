@@ -40,7 +40,12 @@ public class RequestController {
             @Size(max = 1000) String directoryGroupDescription,
             @Size(max = 256) String directoryTargetUser,
             @Size(max = 50) List<@NotBlank @Size(max = 128) String> directoryRequiredKts,
-            LocalDate lastWorkingDay) {}
+            LocalDate lastWorkingDay,
+            /** Joiner journey only: what the joiner fills in on the form. */
+            @Valid JoinerDetails joiner) {}
+
+    public record JoinerDetails(LocalDate startDate, @Size(max = 128) String jobTitle,
+                                @Size(max = 128) String workLocation, @Size(max = 64) String equipment) {}
 
     public record DecisionRequest(@NotNull ApprovalStep.Decision decision, String comment) {}
 
@@ -57,7 +62,9 @@ public class RequestController {
                               String status, Instant createdAt, Instant decidedAt, Instant expiresAt, String opaPath,
                               String cmdbCiId, String cmdbUrl, String freshserviceServiceItemId, String freshserviceUrl,
                               String directoryGroupName, String directoryGroupDescription, String directoryTargetUser,
-                              List<String> directoryRequiredKts, LocalDate lastWorkingDay, List<StepView> steps) {
+                              List<String> directoryRequiredKts, LocalDate lastWorkingDay, String parentRequestId,
+                              String closedByRequestId, LocalDate requesterLeavingOn, JoinerDetails joiner,
+                              List<StepView> steps) {
         static RequestView of(AccessRequest r) {
             ApprovalStep cur = r.current();
             List<StepView> steps = r.steps.stream().map(s -> new StepView(s.level, RequestService.csv(s.assignees),
@@ -70,7 +77,9 @@ public class RequestController {
                     r.directoryGroupName, r.directoryGroupDescription, r.directoryTargetUser,
                     r.directoryRequiredKts == null || r.directoryRequiredKts.isBlank()
                             ? List.of() : List.of(r.directoryRequiredKts.split("\\R")),
-                    r.lastWorkingDay, steps);
+                    r.lastWorkingDay, r.parentRequestId, r.closedByRequestId, r.requesterLeavingOn,
+                    r.startDate == null ? null : new JoinerDetails(r.startDate, r.jobTitle, r.workLocation, r.equipment),
+                    steps);
         }
     }
 
@@ -85,6 +94,7 @@ public class RequestController {
     /**
      * scope = mine (raised by me or I am the backup owner) | approvals (waiting for me) | decided (by me)
      * | involved (every request I can see) | all (super admins only)
+     * | lifecycle (joiner and leaver journeys I can see: my own, my reports', all of them for the People team)
      */
     @GetMapping
     public List<RequestView> list(@RequestParam(defaultValue = "mine") String scope, @RequestHeader("X-User") String user) {
@@ -94,6 +104,23 @@ public class RequestController {
     @GetMapping("/{id}")
     public RequestView get(@PathVariable String id, @RequestHeader("X-User") String user) {
         return RequestView.of(service.get(id, user));
+    }
+
+    /**
+     * A joiner or leaver journey and what it did: the requests it raised (joiner) and the
+     * requests it revoked or cancelled (leaver). Visible to whoever can see the journey.
+     */
+    @GetMapping("/{id}/journey")
+    public Map<String, List<RequestView>> journey(@PathVariable String id, @RequestHeader("X-User") String user) {
+        RequestService.Journey j = service.journey(id, user);
+        return Map.of("raised", j.raised().stream().map(RequestView::of).toList(),
+                "closed", j.closed().stream().map(RequestView::of).toList());
+    }
+
+    /** Internal: where each person's joiner and leaver journeys stand. The BFF builds the people list from it. */
+    @GetMapping("/internal/lifecycle")
+    public List<RequestService.LifecycleState> lifecycle() {
+        return service.lifecycleStates();
     }
 
     @GetMapping("/{id}/activity")

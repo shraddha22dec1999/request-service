@@ -9,7 +9,8 @@ import java.util.List;
 @Entity
 @Table(name = "access_requests")
 public class AccessRequest {
-    public enum Status { PENDING_APPROVAL, PROVISIONING, ACTIVE, REJECTED, CANCELLED, FAILED }
+    /** PENDING_KT: approved, but held back until the person completes the KTs the group requires. */
+    public enum Status { PENDING_APPROVAL, PROVISIONING, ACTIVE, REJECTED, CANCELLED, FAILED, REVOKED, PENDING_KT }
 
     /** The database number. The visible id is REQ-(1000 + seq). */
     @Id
@@ -51,6 +52,17 @@ public class AccessRequest {
     @Column(length = 4000)
     String directoryRequiredKts;
     LocalDate lastWorkingDay;
+    /** Set on a request a joiner journey raised for the joiner: the journey's id. */
+    String parentRequestId;
+    /** Set when a leaver journey revoked or cancelled this request: the journey's id. */
+    String closedByRequestId;
+    /** Set when the requester had a resignation approved or waiting: their last working day. */
+    LocalDate requesterLeavingOn;
+    /** Joiner journey details from the form. */
+    LocalDate startDate;
+    String jobTitle;
+    String workLocation;
+    String equipment;
 
     @OneToMany(mappedBy = "request", cascade = CascadeType.ALL, orphanRemoval = true, fetch = FetchType.EAGER)
     @OrderBy("position ASC")

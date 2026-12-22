@@ -11,6 +11,7 @@ import com.mishcon.portal.common.events.Topics;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -43,7 +44,8 @@ public class RequestService {
     /** How long a request may wait in PROVISIONING before the hand-over event is sent again. */
     static final Duration PROVISIONING_RESEND_AFTER = Duration.ofMinutes(2);
     private static final List<AccessRequest.Status> DUPLICATE_REQUEST_STATUSES = List.of(
-            AccessRequest.Status.PENDING_APPROVAL, AccessRequest.Status.PROVISIONING, AccessRequest.Status.ACTIVE);
+            AccessRequest.Status.PENDING_APPROVAL, AccessRequest.Status.PROVISIONING, AccessRequest.Status.ACTIVE,
+            AccessRequest.Status.PENDING_KT);
 
     private final RequestRepository repo;
     private final OpaClient opa;
@@ -51,14 +53,17 @@ public class RequestService {
     private final Clients clients;
     private final ObjectMapper json;
     private final Set<String> superAdmins;
+    private final ZoneId zone;
 
     public RequestService(RequestRepository repo, OpaClient opa, EventPublisher events, Clients clients,
-                          ObjectMapper json, @Value("${portal.super-admins:}") String superAdmins) {
+                          ObjectMapper json, @Value("${portal.super-admins:}") String superAdmins,
+                          @Value("${portal.time-zone:Europe/London}") String timeZone) {
         this.repo = repo;
         this.opa = opa;
         this.events = events;
         this.clients = clients;
         this.json = json;
+        this.zone = ZoneId.of(timeZone);
         this.superAdmins = new LinkedHashSet<>(Arrays.stream(superAdmins.split(",")).map(String::trim)
                 .filter(s -> !s.isEmpty()).toList());
     }
@@ -68,8 +73,13 @@ public class RequestService {
     @Transactional
     public AccessRequest create(RequestController.CreateRequest in, String user) {
         validateBackupOwner(user, in.backupOwner());
+        LeaverState leaving = leaverState(user);
+        if (leaving.left()) {
+            throw new ApiException(HttpStatus.FORBIDDEN, "LEFT_ORGANISATION",
+                    "Your access ended on your last working day (" + leaving.journey().id() + ")");
+        }
         opa.require(Map.of("action", "request", "user", user, "backup_owner", in.backupOwner(),
-                "catalog", in.catalogueId()));
+                "catalog", in.catalogueId(), "capability", in.capability()));
 
         Clients.CatalogueDetail cat = loadCatalogue(in.catalogueId());
         Clients.CapabilityView cap = cat.capabilities().stream().filter(c -> c.name().equals(in.capability()))
@@ -81,7 +91,7 @@ public class RequestService {
         if (!lifecycle && !in.permanent() && in.months() == 0 && in.days() == 0) {
             throw ApiException.badRequest("BAD_DURATION", "Choose at least 1 day or 1 month, or permanent access");
         }
-        validateDirectoryRequest(in);
+        validateDirectoryRequest(in, LocalDate.now(zone));
 
         AccessRequest r = new AccessRequest(in.catalogueId(), in.capability(), in.option(), user, in.backupOwner(),
                 in.justification(), in.permanent(), in.months(), in.days(), in.directoryGroupName(),
@@ -89,8 +99,18 @@ public class RequestService {
         r.catalogueName = cat.catalogue().name();
         r.risk = cap.risk();
         r.lastWorkingDay = in.lastWorkingDay();
+        if (leaving.journey() != null) {
+            // Approvers see that the person is leaving; the leaver's access removal takes this too.
+            r.requesterLeavingOn = leaving.journey().lastWorkingDay;
+        }
+        if (in.joiner() != null && in.capability().equalsIgnoreCase(JOINER_JOURNEY)) {
+            r.startDate = in.joiner().startDate();
+            r.jobTitle = in.joiner().jobTitle().trim();
+            r.workLocation = in.joiner().workLocation().trim();
+            r.equipment = in.joiner().equipment().trim();
+        }
         if (lifecycle && in.capability().equalsIgnoreCase("Leaver journey")) {
-            r.expiresAt = in.lastWorkingDay().atStartOfDay(ZoneOffset.UTC).toInstant();
+            r.expiresAt = leaverAccessEndsAt(in.lastWorkingDay(), zone);
         }
         if (cat.integrationLinks() != null) {
             r.cmdbCiId = cat.integrationLinks().cmdbCiId();
@@ -153,7 +173,7 @@ public class RequestService {
 
     private static boolean isOpen(AccessRequest request, Instant now) {
         return switch (request.status) {
-            case PENDING_APPROVAL, PROVISIONING -> true;
+            case PENDING_APPROVAL, PROVISIONING, PENDING_KT -> true;
             case ACTIVE -> request.expiresAt == null || request.expiresAt.isAfter(now);
             default -> false;
         };
@@ -170,7 +190,19 @@ public class RequestService {
         return value == null ? "" : value.trim().toLowerCase(Locale.ROOT);
     }
 
+    /**
+     * A leaver works their whole last day: access ends at midnight after it, in the firm's time
+     * zone. Provisioning's hourly expiry job removes it on the first run after that.
+     */
+    static Instant leaverAccessEndsAt(LocalDate lastWorkingDay, ZoneId zone) {
+        return lastWorkingDay.plusDays(1).atStartOfDay(zone).toInstant();
+    }
+
     static void validateDirectoryRequest(RequestController.CreateRequest in) {
+        validateDirectoryRequest(in, LocalDate.now(ZoneOffset.UTC));
+    }
+
+    static void validateDirectoryRequest(RequestController.CreateRequest in, LocalDate today) {
         boolean joiner = in.capability().equalsIgnoreCase("Joiner journey");
         boolean leaver = in.capability().equalsIgnoreCase("Leaver journey");
         boolean lifecycle = joiner || leaver;
@@ -181,17 +213,23 @@ public class RequestService {
         boolean membership = in.capability().equalsIgnoreCase("Add member to AD group");
         boolean removeMember = membership && in.option().equalsIgnoreCase("Remove a member");
         boolean limitedMember = membership && in.option().equalsIgnoreCase("Add a member for a limited time");
+        if (!joiner && in.joiner() != null) {
+            throw ApiException.badRequest("BAD_JOINER_REQUEST", "Joiner details are only valid for a joiner journey");
+        }
         if (lifecycle) {
             if (joiner && (!in.permanent() || in.lastWorkingDay() != null)) {
                 throw ApiException.badRequest("BAD_JOINER_REQUEST",
                         "A joiner journey is a permanent request for the signed-in employee");
+            }
+            if (joiner) {
+                validateJoinerDetails(in.joiner(), today);
             }
             if (leaver && (in.permanent() || in.lastWorkingDay() == null
                     || in.months() != 0 || in.days() != 0)) {
                 throw ApiException.badRequest("BAD_LEAVER_REQUEST",
                         "A leaver journey requires a last working day and no duration");
             }
-            if (leaver && in.lastWorkingDay().isBefore(LocalDate.now(ZoneOffset.UTC))) {
+            if (leaver && in.lastWorkingDay().isBefore(today)) {
                 throw ApiException.badRequest("BAD_LAST_WORKING_DAY",
                         "Last working day cannot be in the past");
             }
@@ -238,6 +276,27 @@ public class RequestService {
         }
     }
 
+    static final List<String> LAPTOPS = List.of("Windows laptop", "MacBook");
+
+    static void validateJoinerDetails(RequestController.JoinerDetails details, LocalDate today) {
+        if (details == null || details.startDate() == null || blank(details.jobTitle())
+                || blank(details.workLocation()) || blank(details.equipment())) {
+            throw ApiException.badRequest("JOINER_DETAILS_REQUIRED",
+                    "Start date, job title, work location and laptop are required");
+        }
+        if (details.startDate().isBefore(today.minusDays(30)) || details.startDate().isAfter(today.plusDays(180))) {
+            throw ApiException.badRequest("BAD_START_DATE",
+                    "Start date must be within the last 30 days or the next 180 days");
+        }
+        if (!LAPTOPS.contains(details.equipment().trim())) {
+            throw ApiException.badRequest("BAD_EQUIPMENT", "Laptop must be one of " + String.join(", ", LAPTOPS));
+        }
+    }
+
+    private static boolean blank(String value) {
+        return value == null || value.isBlank();
+    }
+
     private static boolean hasDirectoryDetails(RequestController.CreateRequest in) {
         return in.directoryGroupName() != null && !in.directoryGroupName().isBlank()
                 || in.directoryGroupDescription() != null && !in.directoryGroupDescription().isBlank()
@@ -245,8 +304,159 @@ public class RequestService {
                 || in.directoryRequiredKts() != null && !in.directoryRequiredKts().isEmpty();
     }
 
+    static final String JOINER_JOURNEY = "Joiner journey";
+    static final String LEAVER_JOURNEY = "Leaver journey";
+
     private static boolean isLifecycle(String capability) {
-        return capability.equalsIgnoreCase("Joiner journey") || capability.equalsIgnoreCase("Leaver journey");
+        return capability.equalsIgnoreCase(JOINER_JOURNEY) || capability.equalsIgnoreCase(LEAVER_JOURNEY);
+    }
+
+    /**
+     * Where a person's resignation stands. {@code journey} is their latest leaver journey that is
+     * waiting, approved or done; {@code left} is true once their access has been removed or their
+     * last working day has passed.
+     */
+    record LeaverState(AccessRequest journey, boolean left) {}
+
+    LeaverState leaverState(String user) {
+        Instant now = Instant.now();
+        for (AccessRequest r : repo.findByRequesterAndCapabilityOrderBySeqDesc(user, LEAVER_JOURNEY)) {
+            switch (r.status) {
+                case REVOKED -> { return new LeaverState(r, true); }
+                case ACTIVE -> { return new LeaverState(r, r.expiresAt != null && !r.expiresAt.isAfter(now)); }
+                case PENDING_APPROVAL, PROVISIONING -> { return new LeaverState(r, false); }
+                default -> { }
+            }
+        }
+        return new LeaverState(null, false);
+    }
+
+    // ---- joiner journey: raise the joiner's access ----------------------------------
+
+    /**
+     * The joiner journey's last approval is in: raise one request per access item of the joiner's
+     * plan (OPA portal/lifecycle/joiner_plan). The manager's approval of the journey covers them,
+     * so they go straight to provisioning. Items the catalogue does not offer, or access the joiner
+     * already holds, are skipped and audited. KTs are scheduled by provisioning.
+     */
+    private void raiseJoinerAccess(AccessRequest journey, String approver) {
+        Object access = opa.query("portal/lifecycle/joiner_plan", Map.of("user", journey.requester)).get("access");
+        Map<String, Clients.CatalogueDetail> catalogues = new HashMap<>();
+        int raised = 0;
+        for (Object entry : access instanceof List<?> list ? list : List.of()) {
+            if (!(entry instanceof Map<?, ?> item)) continue;
+            String catalogueId = text(item.get("catalogue"));
+            String capability = text(item.get("capability"));
+            String option = "equipment".equals(text(item.get("choice"))) && journey.equipment != null
+                    ? journey.equipment : text(item.get("option"));
+            String group = text(item.get("group"));
+            String label = capability + ": " + option + (group == null ? "" : " (" + group + ")");
+            Clients.CatalogueDetail cat;
+            try {
+                cat = catalogues.computeIfAbsent(catalogueId, this::loadCatalogue);
+            } catch (ApiException e) {
+                events.audit("system", "journey.item_skipped", journey.id(), label + ": " + e.getMessage());
+                continue;
+            }
+            Optional<Clients.CapabilityView> cap = cat.capabilities().stream()
+                    .filter(c -> c.name().equals(capability) && c.options().contains(option)).findFirst();
+            if (cap.isEmpty()) {
+                events.audit("system", "journey.item_skipped", journey.id(),
+                        label + ": not offered by " + cat.catalogue().name());
+                continue;
+            }
+            AccessRequest child = new AccessRequest(catalogueId, capability, option, journey.requester,
+                    journey.backupOwner, "Joiner access from " + journey.id(), true, 0, 0, group, null,
+                    group == null ? null : journey.requester, List.of());
+            child.catalogueName = cat.catalogue().name();
+            child.risk = cap.get().risk();
+            child.parentRequestId = journey.id();
+            if (holdsAlready(child)) {
+                events.audit("system", "journey.item_already_held", journey.id(), label + ": already held");
+                continue;
+            }
+            ApprovalStep step = new ApprovalStep(child, 0, "Joiner journey", approver);
+            step.decision = ApprovalStep.Decision.APPROVED;
+            step.decidedBy = approver;
+            step.decidedAt = Instant.now();
+            step.comment = "Approved with joiner journey " + journey.id();
+            child.steps.add(step);
+            child.decidedAt = Instant.now();
+            child = repo.saveAndFlush(child);
+            events.audit("system", "request.created", child.id(),
+                    "Raised by joiner journey " + journey.id() + ": " + label);
+            provision(child);
+            raised++;
+        }
+        events.audit("system", "journey.access_raised", journey.id(), raised + " access requests raised for "
+                + journey.requester);
+        events.notify(journey.requester, "Your onboarding has started", journey.id() + ": " + raised
+                + " access requests raised and your knowledge transfers scheduled. Track them on the request.");
+    }
+
+    private boolean holdsAlready(AccessRequest candidate) {
+        Instant now = Instant.now();
+        return repo.findByRequesterAndCatalogueIdAndCapabilityAndOptionNameAndStatusIn(candidate.requester,
+                        candidate.catalogueId, candidate.capability, candidate.optionName, DUPLICATE_REQUEST_STATUSES)
+                .stream().anyMatch(existing -> isOpen(existing, now) && sameRequestTarget(existing, candidate));
+    }
+
+    private static String text(Object value) {
+        return value instanceof String s && !s.isBlank() ? s : null;
+    }
+
+    // ---- leaver journey: close what is still waiting --------------------------------
+
+    /**
+     * The leaver's access has been removed. Their requests still waiting for approval are
+     * cancelled, so nothing is granted after they have gone.
+     */
+    private void closeWaitingRequestsOf(AccessRequest journey) {
+        List<AccessRequest> waiting = new ArrayList<>(repo.findByRequesterAndStatusOrderBySeqAsc(journey.requester,
+                AccessRequest.Status.PENDING_APPROVAL));
+        waiting.addAll(repo.findByRequesterAndStatusOrderBySeqAsc(journey.requester, AccessRequest.Status.PENDING_KT));
+        for (AccessRequest r : waiting) {
+            AccessRequest.Status was = r.status;
+            ApprovalStep step = r.current();
+            r.status = AccessRequest.Status.CANCELLED;
+            r.decidedAt = Instant.now();
+            r.closedByRequestId = journey.id();
+            if (step != null) {
+                csv(step.assignees).forEach(a -> events.resolveApproval(a, r.id()));
+            }
+            events.audit("system", "request.cancelled", r.id(), "Cancelled: " + journey.requester
+                    + " left (" + journey.id() + ")");
+            events.audit("system", "request.status_changed", r.id(),
+                    "Request status changed from " + was + " to CANCELLED.");
+            repo.save(r);
+        }
+    }
+
+    // ---- journeys: what they did, and where everyone stands ----------------------
+
+    record Journey(List<AccessRequest> raised, List<AccessRequest> closed) {}
+
+    @Transactional(readOnly = true)
+    public Journey journey(String id, String user) {
+        AccessRequest r = get(id, user);
+        if (!isLifecycle(r.capability)) {
+            throw ApiException.badRequest("NOT_A_JOURNEY", r.id() + " is not a joiner or leaver journey");
+        }
+        return new Journey(repo.findByParentRequestIdOrderBySeqAsc(r.id()),
+                repo.findByClosedByRequestIdOrderBySeqAsc(r.id()));
+    }
+
+    /** One line per joiner or leaver journey, newest first. */
+    public record LifecycleState(String person, String journey, String requestId, String status,
+                                 LocalDate date, Instant accessEndsAt) {}
+
+    @Transactional(readOnly = true)
+    public List<LifecycleState> lifecycleStates() {
+        return repo.findByCapabilityInOrderBySeqDesc(List.of(JOINER_JOURNEY, LEAVER_JOURNEY)).stream()
+                .map(r -> new LifecycleState(r.requester, r.capability.equals(JOINER_JOURNEY) ? "JOINER" : "LEAVER",
+                        r.id(), r.status.name(), r.capability.equals(JOINER_JOURNEY) ? r.startDate : r.lastWorkingDay,
+                        r.capability.equals(LEAVER_JOURNEY) ? r.expiresAt : null))
+                .toList();
     }
 
     private Clients.CatalogueDetail loadCatalogue(String id) {
@@ -294,6 +504,9 @@ public class RequestService {
         } else if (r.current() == null) {
             r.decidedAt = Instant.now();
             provision(r);
+            if (r.capability.equalsIgnoreCase(JOINER_JOURNEY)) {
+                raiseJoinerAccess(r, user);
+            }
         } else {
             notifyCurrent(r, "Approval needed");
         }
@@ -360,13 +573,17 @@ public class RequestService {
                 r.directoryGroupName, r.directoryGroupDescription, r.directoryTargetUser,
                 r.directoryRequiredKts == null || r.directoryRequiredKts.isBlank()
                         ? List.of() : List.of(r.directoryRequiredKts.split("\\R")),
-                r.expiresAt);
+                r.expiresAt, r.backupOwner,
+                r.capability.equalsIgnoreCase(JOINER_JOURNEY) ? r.startDate
+                        : r.capability.equalsIgnoreCase(LEAVER_JOURNEY) ? r.lastWorkingDay : null);
     }
 
     /**
      * Applies a provisioning outcome. SUCCEEDED makes the request ACTIVE (also after a successful
-     * retry of a failed job); FAILED marks a waiting request FAILED. Stale or repeated events are
-     * ignored. A revocation does not change the request status.
+     * retry of a failed job, or once a PENDING_KT membership's KTs are complete); PENDING_KT holds a
+     * membership until its required KTs are done; FAILED marks a waiting request FAILED; REVOKED (expiry, a leaver's
+     * access removal, or an ad-hoc revoke) moves an ACTIVE request to REVOKED. Stale or repeated
+     * events are ignored.
      */
     @Transactional
     public void onProvisioningCompleted(ProvisioningCompleted e) {
@@ -380,7 +597,8 @@ public class RequestService {
         boolean changed = false;
         switch (e.status()) {
             case SUCCEEDED -> {
-                if (before == AccessRequest.Status.PROVISIONING || before == AccessRequest.Status.FAILED) {
+                if (before == AccessRequest.Status.PROVISIONING || before == AccessRequest.Status.FAILED
+                        || before == AccessRequest.Status.PENDING_KT) {
                     r.status = AccessRequest.Status.ACTIVE;
                     changed = true;
                 }
@@ -390,12 +608,27 @@ public class RequestService {
                 }
             }
             case FAILED -> {
-                if (before == AccessRequest.Status.PROVISIONING) {
+                if (before == AccessRequest.Status.PROVISIONING || before == AccessRequest.Status.PENDING_KT) {
                     r.status = AccessRequest.Status.FAILED;
                     changed = true;
                 }
             }
-            case REVOKED -> { }
+            case PENDING_KT -> {
+                if (before == AccessRequest.Status.PROVISIONING || before == AccessRequest.Status.FAILED) {
+                    r.status = AccessRequest.Status.PENDING_KT;
+                    changed = true;
+                }
+            }
+            case REVOKED -> {
+                if (before == AccessRequest.Status.ACTIVE) {
+                    r.status = AccessRequest.Status.REVOKED;
+                    r.closedByRequestId = e.causeRequestId();
+                    changed = true;
+                    if (r.capability.equalsIgnoreCase(LEAVER_JOURNEY)) {
+                        closeWaitingRequestsOf(r);
+                    }
+                }
+            }
         }
         if (changed) {
             repo.save(r);
@@ -430,15 +663,23 @@ public class RequestService {
     @Transactional(readOnly = true)
     public AccessRequest get(String id, String user) {
         AccessRequest r = find(id);
+        opa.require(viewInput(r, user));
+        return r;
+    }
+
+    private boolean canView(AccessRequest r, String user) {
+        return involves(r, user) || opa.decide(viewInput(r, user)).allow();
+    }
+
+    private static Map<String, Object> viewInput(AccessRequest r, String user) {
         List<String> approvers = new ArrayList<>();
         r.steps.forEach(s -> {
             approvers.addAll(csv(s.assignees));
             if (s.decidedBy != null) approvers.add(s.decidedBy);
         });
-        opa.require(Map.of("action", "view", "user", user,
+        return Map.of("action", "view", "user", user,
                 "request", Map.of("requester", r.requester, "backup_owner", r.backupOwner, "approvers", approvers,
-                        "catalogue", r.catalogueId, "capability", r.capability)));
-        return r;
+                        "catalogue", r.catalogueId, "capability", r.capability));
     }
 
     @Transactional(readOnly = true)
@@ -459,7 +700,10 @@ public class RequestService {
                     .filter(r -> superAdmins.contains(user) || csv(r.current().assignees).contains(user)).toList();
             case "decided" -> repo.findAllByOrderBySeqDesc().stream()
                     .filter(r -> r.steps.stream().anyMatch(s -> user.equals(s.decidedBy))).toList();
-            default -> throw ApiException.badRequest("BAD_SCOPE", "scope must be mine, approvals, decided, involved or all");
+            case "lifecycle" -> repo.findByCapabilityInOrderBySeqDesc(List.of(JOINER_JOURNEY, LEAVER_JOURNEY)).stream()
+                    .filter(r -> canView(r, user)).toList();
+            default -> throw ApiException.badRequest("BAD_SCOPE",
+                    "scope must be mine, approvals, decided, involved, lifecycle or all");
         };
     }
 

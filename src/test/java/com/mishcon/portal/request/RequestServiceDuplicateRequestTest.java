@@ -37,7 +37,7 @@ class RequestServiceDuplicateRequestTest {
 
     @BeforeEach
     void setUp() {
-        service = new RequestService(repo, opa, events, clients, new ObjectMapper(), "");
+        service = new RequestService(repo, opa, events, clients, new ObjectMapper(), "", "Europe/London");
         when(opa.require(any())).thenReturn(new OpaClient.Decision(true, List.of(), List.of()));
         when(clients.catalogue(CATALOGUE)).thenReturn(new Clients.CatalogueDetail(
                 new Clients.CatalogueView(CATALOGUE, "Product", "manpreet", "amit"),
@@ -96,6 +96,6 @@ class RequestServiceDuplicateRequestTest {
 
     private static RequestController.CreateRequest input() {
         return new RequestController.CreateRequest(CATALOGUE, CAPABILITY, OPTION, "Project", "aman",
-                false, 1, 0, null, null, null, null, null, List.of(), null);
+                false, 1, 0, null, null, null, null, null, List.of(), null, null);
     }
 }
