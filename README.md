@@ -8,6 +8,8 @@ The UI never calls this service directly: every call comes through the BFF
 provisioning. After the last approval the request is `PROVISIONING` until provisioning-service reports
 back on `portal.provisioning.completed`; then it is `ACTIVE` or `FAILED` (a successful retry of a failed
 job makes it `ACTIVE`). Requests still provisioning after 2 minutes get the hand-over sent again.
+Successful approval, rejection, or delegation resolves the acting approver's matching reminder as read;
+the requester's outcome notification remains unread.
 
 ## Build and run
 
@@ -33,4 +35,5 @@ To run the whole portal locally, use `docker compose up --build -d` in `../self-
 | `OPA_URL` | `http://localhost:8181` | Open Policy Agent |
 | `BFF_URL` | `http://localhost:8080` | The BFF. All calls to other portal services go here |
 | `INTERNAL_TOKEN` | `local-dev-internal-token` | Shared secret the BFF requires on `/internal` calls. Set a strong value outside local development |
-| `SUPER_ADMINS` | `super_admin_1,super_admin_2` | Users who see every pending request |
+| `SUPER_ADMINS` | `super_admin_1` | User who sees every pending request |
+| `DEMO_DATA_ENABLED` | `false` | Seed three sample requests when the database is empty |
