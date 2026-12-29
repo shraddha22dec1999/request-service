@@ -14,5 +14,7 @@ public interface RequestRepository extends JpaRepository<AccessRequest, Long> {
     List<AccessRequest> findByCatalogueIdAndCapabilityAndOptionNameAndStatusIn(
             String catalogueId, String capability, String optionName, List<AccessRequest.Status> statuses);
 
+    List<AccessRequest> findByCatalogueIdAndStatusIn(String catalogueId, List<AccessRequest.Status> statuses);
+
     List<AccessRequest> findAllByOrderBySeqDesc();
 }

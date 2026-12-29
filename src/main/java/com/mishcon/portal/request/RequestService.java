@@ -3,6 +3,7 @@ package com.mishcon.portal.request;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mishcon.portal.common.ApiException;
+import com.mishcon.portal.common.CloudCatalogue;
 import com.mishcon.portal.common.EventPublisher;
 import com.mishcon.portal.common.OpaClient;
 import com.mishcon.portal.common.ProductAccessGroups;
@@ -88,8 +89,11 @@ public class RequestService {
             throw ApiException.badRequest("BAD_OPTION", "Unknown option " + in.option());
         }
         boolean productCatalogue = in.catalogueId().equals("app_engg_catalogue");
-        String targetUser = productTargetUser(in, user, productCatalogue);
-        Map<String, String> details = productDetails(in, productCatalogue);
+        boolean cloudCatalogue = in.catalogueId().equals(CloudCatalogue.ID);
+        String targetUser = targetUser(in, user,
+                productCatalogue || cloudCatalogue && CloudCatalogue.isAccess(in.capability()));
+        Map<String, String> details = cloudCatalogue
+                ? CloudCatalogue.details(in.capability(), in.option(), in.details()) : productDetails(in, productCatalogue);
         if (productCatalogue && in.capability().equals("Grant repository access")) {
             details = Map.of("repository", String.join(", ", checkedRepositories(details.get("repository"))));
         }
@@ -106,6 +110,9 @@ public class RequestService {
         if (productCatalogue && !timedAccess && (!in.permanent() || in.months() != 0 || in.days() != 0)) {
             throw ApiException.badRequest("BAD_DURATION", "This Product request does not have an access duration");
         }
+        if (cloudCatalogue) {
+            requireCloudDuration(in);
+        }
         if (action == null && !journey && !in.permanent() && in.months() == 0 && in.days() == 0) {
             throw ApiException.badRequest("BAD_DURATION", "Choose at least 1 day or 1 month, or permanent access");
         }
@@ -117,7 +124,7 @@ public class RequestService {
                 !groupAccess ? in.directoryGroupName() : productGroups.size() == 1 ? productGroups.get(0) : null,
                 in.directoryGroupDescription(),
                 !groupAccess ? in.directoryTargetUser() : targetUser,
-                in.directoryRequiredKts(), productCatalogue ? targetUser : null, details);
+                in.directoryRequiredKts(), targetUser, details);
         r.catalogueName = cat.catalogue().name();
         r.risk = cap.risk();
         if (action != null) {
@@ -145,6 +152,9 @@ public class RequestService {
             }
         }
         rejectDuplicateRequest(r);
+        if (CloudCatalogue.handles(in.catalogueId(), in.capability())) {
+            requireCloudRequestPossible(r);
+        }
 
         if (groupAccess) {
             rejectGroupsAlreadyCovered(r, productGroups);
@@ -165,8 +175,8 @@ public class RequestService {
             }
             r.steps.add(step);
         } else {
-            List<String> l1 = approversFor(user, "L1", cat.catalogue().l1());
-            List<String> l2 = approversFor(user, "L2", cat.catalogue().l2());
+            List<String> l1 = decidersFor(user, targetUser, approversFor(user, "L1", cat.catalogue().l1()));
+            List<String> l2 = decidersFor(user, targetUser, approversFor(user, "L2", cat.catalogue().l2()));
             if (new LinkedHashSet<>(l1).equals(new LinkedHashSet<>(l2))) {
                 r.steps.add(new ApprovalStep(r, 0, "L1+L2", String.join(",", l1)));
             } else {
@@ -182,10 +192,59 @@ public class RequestService {
         return r;
     }
 
-    private String productTargetUser(RequestController.CreateRequest in, String user, boolean productCatalogue) {
-        if (!productCatalogue) {
+    private static void requireCloudDuration(RequestController.CreateRequest in) {
+        boolean ends = !in.permanent();
+        switch (CloudCatalogue.timing(in.capability(), in.option())) {
+            case NONE -> {
+                if (ends || in.months() != 0 || in.days() != 0) {
+                    throw ApiException.badRequest("BAD_DURATION", "This Cloud request does not have a duration");
+                }
+            }
+            case REQUIRED -> {
+                if (!ends) throw ApiException.badRequest("BAD_DURATION", "Cloud roles are always for a limited time");
+            }
+            case OPTIONAL -> { }
+        }
+    }
+
+    /** Refuses a request that cannot be carried out, or that another open request already asks for. */
+    private void requireCloudRequestPossible(AccessRequest r) {
+        String person = r.targetUser == null ? r.requester : r.targetUser;
+        String claim = CloudCatalogue.claim(r.catalogueId, r.capability, r.optionName, r.details, person);
+        if (claim != null) {
+            for (AccessRequest open : repo.findByCatalogueIdAndStatusIn(r.catalogueId,
+                    List.of(AccessRequest.Status.PENDING_APPROVAL, AccessRequest.Status.PROVISIONING))) {
+                if (claim.equals(CloudCatalogue.claim(open.catalogueId, open.capability, open.optionName, open.details,
+                        open.targetUser == null ? open.requester : open.targetUser))) {
+                    throw ApiException.conflict("DUPLICATE_REQUEST", open.id() + " already asks for this and is not finished yet.");
+                }
+            }
+        }
+        try {
+            clients.checkCloud(r.capability, r.optionName, person, r.details);
+        } catch (RestClientException e) {
+            throw new ApiException(HttpStatus.BAD_GATEWAY, "CLOUD_CHECK_UNAVAILABLE",
+                    "Could not check this against the cloud inventory. Try again in a moment.");
+        }
+    }
+
+    /** Nobody approves their own access: when it is for one of the approvers, the others or a super admin decide. */
+    private List<String> decidersFor(String requester, String target, List<String> approvers) {
+        if (target == null || !approvers.contains(target)) return approvers;
+        List<String> others = approvers.stream().filter(a -> !a.equals(target)).toList();
+        if (others.isEmpty()) {
+            others = superAdmins.stream().filter(a -> !a.equals(target) && !a.equals(requester)).toList();
+        }
+        if (others.isEmpty()) {
+            throw new ApiException(HttpStatus.CONFLICT, "NO_APPROVER", "Nobody else is available to approve this access");
+        }
+        return others;
+    }
+
+    private String targetUser(RequestController.CreateRequest in, String user, boolean onBehalf) {
+        if (!onBehalf) {
             if (in.targetUser() != null && !in.targetUser().isBlank()) {
-                throw ApiException.badRequest("BAD_TARGET_USER", "On-behalf requests are only supported for Product");
+                throw ApiException.badRequest("BAD_TARGET_USER", "This request cannot be raised for someone else");
             }
             return null;
         }
@@ -205,7 +264,7 @@ public class RequestService {
         Map<String, String> supplied = in.details() == null ? Map.of() : in.details();
         if (!productCatalogue) {
             if (!supplied.isEmpty()) {
-                throw ApiException.badRequest("BAD_REQUEST_DETAILS", "Card details are only supported for Product");
+                throw ApiException.badRequest("BAD_REQUEST_DETAILS", "Card details are not supported for this catalogue");
             }
             return Map.of();
         }
@@ -460,6 +519,9 @@ public class RequestService {
                 throw ApiException.forbidden("Only this access group's admin can decide the request");
             }
         } else {
+            if (user.equals(r.targetUser)) {
+                throw ApiException.forbidden("Nobody can decide a request for their own access");
+            }
             Map<String, Object> input = new HashMap<>();
             input.put("action", decision == ApprovalStep.Decision.APPROVED ? "approve" : "reject");
             input.put("user", user);
@@ -516,6 +578,9 @@ public class RequestService {
         input.put("step", step.level.startsWith("L1") ? "L1" : "L2");
         input.put("delegate_to", to);
         opa.require(input);
+        if (to.equals(r.targetUser)) {
+            throw ApiException.badRequest("BAD_DELEGATE", "This request is for " + to + ", so they cannot decide it");
+        }
 
         step.note = "Delegated by " + user + (step.assignees.equals(user) ? "" : " (was " + step.assignees + ")");
         step.delegatedFrom = user;
@@ -591,8 +656,8 @@ public class RequestService {
     }
 
     /**
-     * Applies a provisioning outcome. SUCCEEDED makes the request ACTIVE, or COMPLETED for a joiner
-     * or leaver (also after a successful retry of a failed job); FAILED marks a waiting request
+     * Applies a provisioning outcome. SUCCEEDED makes the request ACTIVE, or COMPLETED for a joiner,
+     * a leaver or a one-off Cloud change (also after a successful retry of a failed job); FAILED marks a waiting request
      * FAILED; REVOKED marks active access REVOKED. Stale or repeated events are ignored.
      */
     @Transactional
@@ -608,7 +673,9 @@ public class RequestService {
         switch (e.status()) {
             case SUCCEEDED -> {
                 if (before == AccessRequest.Status.PROVISIONING || before == AccessRequest.Status.FAILED) {
-                    r.status = r.isLifecycle() ? AccessRequest.Status.COMPLETED : AccessRequest.Status.ACTIVE;
+                    boolean done = r.isLifecycle() || !r.details.isEmpty()
+                            && CloudCatalogue.isOneOff(r.catalogueId, r.capability, r.optionName);
+                    r.status = done ? AccessRequest.Status.COMPLETED : AccessRequest.Status.ACTIVE;
                     if (r.isLifecycle()) {
                         completeLifecycle(r);
                     }
@@ -736,7 +803,7 @@ public class RequestService {
                 yield repo.findAllByOrderBySeqDesc();
             }
             case "approvals" -> repo.findByStatusOrderBySeqDesc(AccessRequest.Status.PENDING_APPROVAL).stream()
-                    .filter(r -> !r.requester.equals(user))
+                    .filter(r -> !r.requester.equals(user) && !user.equals(r.targetUser))
                     .filter(r -> csv(r.current().assignees).contains(user)
                             // Group access is decided by the group's admin only, not by any super admin.
                             || superAdmins.contains(user) && !r.current().level.equals(GROUP_ADMIN)).toList();
@@ -787,6 +854,12 @@ public class RequestService {
             }
             List<String> now = opa.decide(Map.of("action", "approvers", "user", r.requester, "requester", r.requester,
                     "step", s.level.startsWith("L1") ? "L1" : "L2")).approvers();
+            try {
+                now = decidersFor(r.requester, r.targetUser, now);
+            } catch (ApiException e) {
+                log.warn("{} stays with {}: {}", r.id(), s.assignees, e.getMessage());
+                continue;
+            }
             if (!now.isEmpty() && !new LinkedHashSet<>(now).equals(new LinkedHashSet<>(csv(s.assignees)))) {
                 String before = s.assignees;
                 s.assignees = String.join(",", now);
