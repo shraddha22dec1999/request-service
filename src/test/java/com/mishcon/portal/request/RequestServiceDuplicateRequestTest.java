@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -13,8 +14,10 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mishcon.portal.common.ApiException;
 import com.mishcon.portal.common.EventPublisher;
 import com.mishcon.portal.common.OpaClient;
+import com.mishcon.portal.common.ProductAccessGroups;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -27,6 +30,7 @@ class RequestServiceDuplicateRequestTest {
     private static final String CATALOGUE = "app_engg_catalogue";
     private static final String CAPABILITY = "Grant repository access";
     private static final String OPTION = "Write access";
+    private static final Map<String, String> DETAILS = Map.of("repository", "mishcon/product-services");
 
     @Mock RequestRepository repo;
     @Mock OpaClient opa;
@@ -43,6 +47,7 @@ class RequestServiceDuplicateRequestTest {
         when(clients.catalogue(CATALOGUE)).thenReturn(new Clients.CatalogueDetail(
                 new Clients.CatalogueView(CATALOGUE, "Product", "manpreet", "amit"),
                 List.of(new Clients.CapabilityView(CAPABILITY, "Medium", List.of(OPTION))), null));
+        lenient().when(opa.getData("people/" + REQUESTER)).thenReturn(Map.of("name", "Shraddha"));
     }
 
     @Test
@@ -69,7 +74,7 @@ class RequestServiceDuplicateRequestTest {
     @Test
     void permitsARequestAfterThePreviousAccessExpires() {
         stubExisting(existing(AccessRequest.Status.ACTIVE, Instant.now().minusSeconds(1)));
-        when(opa.decide(any())).thenReturn(new OpaClient.Decision(true, List.of(), List.of("manpreet")));
+        when(clients.ensureProductGroup(any())).thenReturn(new Clients.GroupOwnerView("manpreet"));
         when(repo.saveAndFlush(any(AccessRequest.class))).thenAnswer(invocation -> {
             AccessRequest created = invocation.getArgument(0);
             created.seq = 100L;
@@ -89,7 +94,8 @@ class RequestServiceDuplicateRequestTest {
 
     private static AccessRequest existing(AccessRequest.Status status, Instant expiresAt) {
         AccessRequest request = new AccessRequest(CATALOGUE, CAPABILITY, OPTION, REQUESTER, "aman",
-                "Project", false, 1, 0, null, null, null, List.of());
+                "Project", false, 1, 0, ProductAccessGroups.forRequest(CAPABILITY, OPTION, DETAILS), null,
+                REQUESTER, List.of(), REQUESTER, DETAILS);
         request.status = status;
         request.expiresAt = expiresAt;
         return request;
@@ -97,6 +103,7 @@ class RequestServiceDuplicateRequestTest {
 
     private static RequestController.CreateRequest input() {
         return new RequestController.CreateRequest(CATALOGUE, CAPABILITY, OPTION, "Project", "aman",
-                false, 1, 0, null, null, null, null, null, List.of(), null, null);
+                false, 1, 0, null, null, null, null, null, List.of(), null, null,
+                DETAILS, REQUESTER);
     }
 }

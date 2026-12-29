@@ -42,7 +42,19 @@ public class RequestController {
             @Size(max = 50) List<@NotBlank @Size(max = 128) String> directoryRequiredKts,
             LocalDate lastWorkingDay,
             /** Only for "Onboard a joiner" and "Offboard a leaver". */
-            @Valid PersonInput person) {}
+            @Valid PersonInput person,
+            @Size(max = 32) Map<String, String> details,
+            @Size(max = 80) String targetUser) {
+        public CreateRequest(String catalogueId, String capability, String option, String justification,
+                             String backupOwner, boolean permanent, int months, int days, String opaPath,
+                             Object opaValue, String directoryGroupName, String directoryGroupDescription,
+                             String directoryTargetUser, List<String> directoryRequiredKts,
+                             LocalDate lastWorkingDay, PersonInput person) {
+            this(catalogueId, capability, option, justification, backupOwner, permanent, months, days, opaPath,
+                    opaValue, directoryGroupName, directoryGroupDescription, directoryTargetUser,
+                    directoryRequiredKts, lastWorkingDay, person, Map.of(), null);
+        }
+    }
 
     /**
      * A joiner: name, title, team and start date (the portal id is generated).
@@ -80,7 +92,7 @@ public class RequestController {
                               String cmdbCiId, String cmdbUrl, String freshserviceServiceItemId, String freshserviceUrl,
                               String directoryGroupName, String directoryGroupDescription, String directoryTargetUser,
                               List<String> directoryRequiredKts, LocalDate lastWorkingDay, List<StepView> steps,
-                              PersonView person) {
+                              PersonView person, String targetUser, Map<String, String> details) {
         static RequestView of(AccessRequest r) {
             ApprovalStep cur = r.current();
             List<StepView> steps = r.steps.stream().map(s -> new StepView(s.level, RequestService.csv(s.assignees),
@@ -93,7 +105,7 @@ public class RequestController {
                     r.directoryGroupName, r.directoryGroupDescription, r.directoryTargetUser,
                     r.directoryRequiredKts == null || r.directoryRequiredKts.isBlank()
                             ? List.of() : List.of(r.directoryRequiredKts.split("\\R")),
-                    r.lastWorkingDay, steps, PersonView.of(r));
+                    r.lastWorkingDay, steps, PersonView.of(r), r.targetUser, Map.copyOf(r.details));
         }
     }
 

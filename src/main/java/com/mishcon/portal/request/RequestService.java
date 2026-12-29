@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mishcon.portal.common.ApiException;
 import com.mishcon.portal.common.EventPublisher;
 import com.mishcon.portal.common.OpaClient;
+import com.mishcon.portal.common.ProductAccessGroups;
 import com.mishcon.portal.common.events.PersonChange;
 import com.mishcon.portal.common.events.ProvisioningCompleted;
 import com.mishcon.portal.common.events.ProvisioningRequested;
@@ -46,6 +47,8 @@ public class RequestService {
     private static final List<AccessRequest.Status> DUPLICATE_REQUEST_STATUSES = List.of(
             AccessRequest.Status.PENDING_APPROVAL, AccessRequest.Status.PROVISIONING, AccessRequest.Status.ACTIVE);
 
+    static final String GROUP_ADMIN = "Group admin";
+
     private final RequestRepository repo;
     private final OpaClient opa;
     private final EventPublisher events;
@@ -80,19 +83,32 @@ public class RequestService {
         if (!cap.options().contains(in.option())) {
             throw ApiException.badRequest("BAD_OPTION", "Unknown option " + in.option());
         }
+        boolean productCatalogue = in.catalogueId().equals("app_engg_catalogue");
+        String targetUser = productTargetUser(in, user, productCatalogue);
+        Map<String, String> details = productDetails(in, productCatalogue);
+        String productGroup = productCatalogue
+                ? ProductAccessGroups.forRequest(in.capability(), in.option(), details) : null;
         String action = Lifecycle.actionFor(in.capability());
         if (action == null && in.person() != null) {
             throw ApiException.badRequest("BAD_PERSON", "Person details are only for joiner and leaver requests");
         }
         boolean journey = isJourney(in.capability());
+        boolean timedAccess = !productCatalogue || productGroup != null
+                || (in.capability().equalsIgnoreCase("Request an API key") && !in.option().equals("Revoke a key"));
+        if (productCatalogue && !timedAccess && (!in.permanent() || in.months() != 0 || in.days() != 0)) {
+            throw ApiException.badRequest("BAD_DURATION", "This Product request does not have an access duration");
+        }
         if (action == null && !journey && !in.permanent() && in.months() == 0 && in.days() == 0) {
             throw ApiException.badRequest("BAD_DURATION", "Choose at least 1 day or 1 month, or permanent access");
         }
         validateDirectoryRequest(in);
 
         AccessRequest r = new AccessRequest(in.catalogueId(), in.capability(), in.option(), user, in.backupOwner(),
-                in.justification(), in.permanent(), in.months(), in.days(), in.directoryGroupName(),
-                in.directoryGroupDescription(), in.directoryTargetUser(), in.directoryRequiredKts());
+                in.justification(), in.permanent(), in.months(), in.days(),
+                productGroup == null ? in.directoryGroupName() : productGroup,
+                in.directoryGroupDescription(),
+                productGroup == null ? in.directoryTargetUser() : targetUser,
+                in.directoryRequiredKts(), productCatalogue ? targetUser : null, details);
         r.catalogueName = cat.catalogue().name();
         r.risk = cap.risk();
         if (action != null) {
@@ -121,13 +137,28 @@ public class RequestService {
         }
         rejectDuplicateRequest(r);
 
-        List<String> l1 = approversFor(user, "L1", cat.catalogue().l1());
-        List<String> l2 = approversFor(user, "L2", cat.catalogue().l2());
-        if (new LinkedHashSet<>(l1).equals(new LinkedHashSet<>(l2))) {
-            r.steps.add(new ApprovalStep(r, 0, "L1+L2", String.join(",", l1)));
+        if (productGroup != null) {
+            String owner = clients.ensureProductGroup(productGroup).owner();
+            if (owner == null || owner.isBlank()) {
+                throw new ApiException(HttpStatus.BAD_GATEWAY, "GROUP_ADMIN_UNAVAILABLE",
+                        "The Product access group has no configured admin");
+            }
+            List<String> approvers = groupApprovers(owner, user, targetUser);
+            ApprovalStep step = new ApprovalStep(r, 0, GROUP_ADMIN, String.join(",", approvers));
+            if (!approvers.contains(owner)) {
+                step.note = "Sent to " + step.assignees + " because group admin " + owner
+                        + " cannot approve their own access or is away";
+            }
+            r.steps.add(step);
         } else {
-            r.steps.add(new ApprovalStep(r, 0, "L1", String.join(",", l1)));
-            r.steps.add(new ApprovalStep(r, 1, "L2", String.join(",", l2)));
+            List<String> l1 = approversFor(user, "L1", cat.catalogue().l1());
+            List<String> l2 = approversFor(user, "L2", cat.catalogue().l2());
+            if (new LinkedHashSet<>(l1).equals(new LinkedHashSet<>(l2))) {
+                r.steps.add(new ApprovalStep(r, 0, "L1+L2", String.join(",", l1)));
+            } else {
+                r.steps.add(new ApprovalStep(r, 0, "L1", String.join(",", l1)));
+                r.steps.add(new ApprovalStep(r, 1, "L2", String.join(",", l2)));
+            }
         }
         r = repo.saveAndFlush(r);
 
@@ -135,6 +166,97 @@ public class RequestService {
                 + ", backup owner " + r.backupOwner + "; status " + r.status);
         notifyCurrent(r, "Approval needed");
         return r;
+    }
+
+    private String productTargetUser(RequestController.CreateRequest in, String user, boolean productCatalogue) {
+        if (!productCatalogue) {
+            if (in.targetUser() != null && !in.targetUser().isBlank()) {
+                throw ApiException.badRequest("BAD_TARGET_USER", "On-behalf requests are only supported for Product");
+            }
+            return null;
+        }
+        String target = in.targetUser() == null || in.targetUser().isBlank() ? user : in.targetUser().trim();
+        if (!target.matches("[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")) {
+            throw ApiException.badRequest("BAD_TARGET_USER", "Choose an active employee");
+        }
+        Object person = opa.getData("people/" + target);
+        Set<String> leavers = stringSet(opa.getData("platform/leavers"));
+        if (!(person instanceof Map<?, ?>) || leavers.contains(target)) {
+            throw ApiException.badRequest("BAD_TARGET_USER", "Choose an active employee");
+        }
+        return target;
+    }
+
+    static Map<String, String> productDetails(RequestController.CreateRequest in, boolean productCatalogue) {
+        Map<String, String> supplied = in.details() == null ? Map.of() : in.details();
+        if (!productCatalogue) {
+            if (!supplied.isEmpty()) {
+                throw ApiException.badRequest("BAD_REQUEST_DETAILS", "Card details are only supported for Product");
+            }
+            return Map.of();
+        }
+        Set<String> required = switch (in.capability()) {
+            case "Grant repository access" -> Set.of("repository");
+            case "Run GitHub workflow" -> in.option().equals("Run a release workflow")
+                    ? Set.of("repository", "workflowName", "branch", "environment", "releaseVersion")
+                    : Set.of("repository", "workflowName", "branch", "environment");
+            case "Create a Jira project" -> Set.of("projectName", "projectKey", "projectDescription");
+            case "Request an API key" -> in.option().equals("Create a key")
+                    ? Set.of("apiName", "environment", "scope")
+                    : Set.of("apiName", "environment", "scope", "keyReference");
+            case "Request Confluence space access" -> Set.of("spaceName");
+            case "Create a Confluence space" -> Set.of("spaceName", "spaceDescription");
+            case "Request Jira project access" -> Set.of("projectName");
+            // Cards a catalogue owner adds later: at least what it is for, by name and description.
+            default -> Set.of("resourceName", "resourceDescription");
+        };
+        Map<String, String> details = new HashMap<>();
+        for (Map.Entry<String, String> entry : supplied.entrySet()) {
+            if (!required.contains(entry.getKey()) || entry.getValue() == null || entry.getValue().isBlank()) {
+                throw ApiException.badRequest("BAD_REQUEST_DETAILS", "Invalid Product request details");
+            }
+            String value = entry.getValue().trim();
+            if (value.length() > 2000) {
+                throw ApiException.badRequest("BAD_REQUEST_DETAILS", "Product request details are too long");
+            }
+            if (entry.getKey().equals("projectKey") && !value.matches("[A-Z][A-Z0-9]{1,9}")) {
+                throw ApiException.badRequest("BAD_PROJECT_KEY",
+                        "Project key must be 2-10 capital letters or digits, starting with a letter");
+            }
+            details.put(entry.getKey(), value);
+        }
+        if (!details.keySet().containsAll(required)) {
+            throw ApiException.badRequest("REQUEST_DETAILS_REQUIRED",
+                    "Required details: " + String.join(", ", required.stream().sorted().toList()));
+        }
+        return Map.copyOf(details);
+    }
+
+    private static Set<String> stringSet(Object value) {
+        if (!(value instanceof List<?> values)) return Set.of();
+        return values.stream().filter(String.class::isInstance).map(String.class::cast)
+                .collect(java.util.stream.Collectors.toSet());
+    }
+
+    /**
+     * Who decides a group access request: the group's admin. When the admin is the requester, the
+     * person it is for, away or has left, it goes to the admin's own manager, then to super admins.
+     */
+    private List<String> groupApprovers(String owner, String requester, String target) {
+        Set<String> unavailable = new LinkedHashSet<>(stringSet(opa.getData("platform/leavers")));
+        unavailable.addAll(stringSet(opa.getData("platform/inactive")));
+        unavailable.add(requester);
+        if (target != null) unavailable.add(target);
+        if (!unavailable.contains(owner)) return List.of(owner);
+        List<String> managers = approversFor(owner, "L1", "").stream()
+                .filter(a -> !a.isBlank() && !unavailable.contains(a)).toList();
+        if (!managers.isEmpty()) return managers;
+        List<String> admins = superAdmins.stream().filter(a -> !unavailable.contains(a)).toList();
+        if (admins.isEmpty()) {
+            throw new ApiException(HttpStatus.CONFLICT, "NO_GROUP_APPROVER",
+                    "Nobody is available to approve access to this group");
+        }
+        return admins;
     }
 
     private List<String> approversFor(String requester, String level, String catalogueFallback) {
@@ -173,7 +295,9 @@ public class RequestService {
         return Objects.equals(existing.opaPath, candidate.opaPath)
                 && Objects.equals(existing.opaValueJson, candidate.opaValueJson)
                 && targetKey(existing.directoryGroupName).equals(targetKey(candidate.directoryGroupName))
-                && targetKey(existing.directoryTargetUser).equals(targetKey(candidate.directoryTargetUser));
+                && targetKey(existing.directoryTargetUser).equals(targetKey(candidate.directoryTargetUser))
+                && targetKey(existing.targetUser).equals(targetKey(candidate.targetUser))
+                && Objects.equals(existing.details, candidate.details);
     }
 
     private static String targetKey(String value) {
@@ -278,13 +402,20 @@ public class RequestService {
         if (decision == ApprovalStep.Decision.REJECTED && (comment == null || comment.isBlank())) {
             throw ApiException.badRequest("COMMENT_REQUIRED", "A comment is required when rejecting");
         }
-        Map<String, Object> input = new HashMap<>();
-        input.put("action", decision == ApprovalStep.Decision.APPROVED ? "approve" : "reject");
-        input.put("user", user);
-        input.put("requester", r.requester);
-        input.put("step", step.level.startsWith("L1") ? "L1" : "L2");
-        input.put("delegates", step.delegatedFrom == null ? List.of() : csv(step.assignees));
-        opa.require(input);
+        if (step.level.equals(GROUP_ADMIN)) {
+            if (r.requester.equals(user) || user.equals(r.targetUser)
+                    || !csv(step.assignees).contains(user)) {
+                throw ApiException.forbidden("Only this access group's admin can decide the request");
+            }
+        } else {
+            Map<String, Object> input = new HashMap<>();
+            input.put("action", decision == ApprovalStep.Decision.APPROVED ? "approve" : "reject");
+            input.put("user", user);
+            input.put("requester", r.requester);
+            input.put("step", step.level.startsWith("L1") ? "L1" : "L2");
+            input.put("delegates", step.delegatedFrom == null ? List.of() : csv(step.assignees));
+            opa.require(input);
+        }
 
         step.decision = decision;
         step.decidedBy = user;
@@ -300,14 +431,15 @@ public class RequestService {
             r.decidedAt = Instant.now();
             events.audit(user, "request.status_changed", r.id(),
                     "Request status changed from " + before + " to " + r.status + ".");
-            events.notify(r.requester, "Request rejected", r.id() + " was rejected by " + user + ". " + (comment == null ? "" : comment));
+            notifyRequesterAndTarget(r, "Request rejected",
+                    r.id() + " was rejected by " + user + ". " + (comment == null ? "" : comment));
         } else if (r.current() == null) {
             r.decidedAt = Instant.now();
             if (r.effectiveDate != null && r.effectiveDate.isAfter(lifecycle.today())) {
                 r.status = AccessRequest.Status.SCHEDULED;
                 events.audit("system", "request.scheduled", r.id(), "Approved. Runs on " + r.effectiveDate);
-                events.notify(r.requester, "Request scheduled", r.id() + " (" + describe(r) + ") is approved and runs on "
-                        + r.effectiveDate + ".");
+                notifyRequesterAndTarget(r, "Request scheduled",
+                        r.id() + " (" + describe(r) + ") is approved and runs on " + r.effectiveDate + ".");
             } else {
                 provision(r);
             }
@@ -321,6 +453,10 @@ public class RequestService {
     public AccessRequest delegate(String id, String user, String to) {
         AccessRequest r = pending(id);
         ApprovalStep step = r.current();
+        if (step.level.equals(GROUP_ADMIN)) {
+            throw ApiException.badRequest("GROUP_ADMIN_CANNOT_DELEGATE",
+                    "Group-admin requests must be decided by the configured group admin");
+        }
         Map<String, Object> input = new HashMap<>();
         input.put("action", "delegate");
         input.put("user", user);
@@ -344,8 +480,8 @@ public class RequestService {
         if (r.status != AccessRequest.Status.SCHEDULED) {
             r = pending(id);
         }
-        if (!r.requester.equals(user)) {
-            throw ApiException.forbidden("Only the requester can cancel a request");
+        if (!r.requester.equals(user) && !user.equals(r.targetUser)) {
+            throw ApiException.forbidden("Only the requester or target employee can cancel a request");
         }
         AccessRequest.Status before = r.status;
         r.status = AccessRequest.Status.CANCELLED;
@@ -382,7 +518,7 @@ public class RequestService {
                 r.directoryGroupName, r.directoryGroupDescription, r.directoryTargetUser,
                 r.directoryRequiredKts == null || r.directoryRequiredKts.isBlank()
                         ? List.of() : List.of(r.directoryRequiredKts.split("\\R")),
-                r.expiresAt, person);
+                r.expiresAt, person, r.targetUser, r.details);
     }
 
     /**
@@ -527,6 +663,7 @@ public class RequestService {
             approvers.addAll(csv(s.assignees));
             if (s.decidedBy != null) approvers.add(s.decidedBy);
         });
+        if (r.targetUser != null) approvers.add(r.targetUser);
         opa.require(Map.of("action", "view", "user", user,
                 "request", Map.of("requester", r.requester, "backup_owner", r.backupOwner, "approvers", approvers,
                         "catalogue", r.catalogueId, "capability", r.capability)));
@@ -537,7 +674,7 @@ public class RequestService {
     public List<AccessRequest> list(String scope, String user) {
         return switch (scope) {
             case "mine" -> repo.findAllByOrderBySeqDesc().stream()
-                    .filter(r -> r.requester.equals(user) || user.equals(r.backupOwner)).toList();
+                    .filter(r -> r.requester.equals(user) || user.equals(r.targetUser) || user.equals(r.backupOwner)).toList();
             case "involved" -> isAdmin(user) ? repo.findAllByOrderBySeqDesc()
                     : repo.findAllByOrderBySeqDesc().stream().filter(r -> involves(r, user)).toList();
             case "all" -> {
@@ -548,7 +685,9 @@ public class RequestService {
             }
             case "approvals" -> repo.findByStatusOrderBySeqDesc(AccessRequest.Status.PENDING_APPROVAL).stream()
                     .filter(r -> !r.requester.equals(user))
-                    .filter(r -> superAdmins.contains(user) || csv(r.current().assignees).contains(user)).toList();
+                    .filter(r -> csv(r.current().assignees).contains(user)
+                            // Group access is decided by the group's admin only, not by any super admin.
+                            || superAdmins.contains(user) && !r.current().level.equals(GROUP_ADMIN)).toList();
             case "decided" -> repo.findAllByOrderBySeqDesc().stream()
                     .filter(r -> r.steps.stream().anyMatch(s -> user.equals(s.decidedBy))).toList();
             default -> throw ApiException.badRequest("BAD_SCOPE", "scope must be mine, approvals, decided, involved or all");
@@ -561,7 +700,7 @@ public class RequestService {
 
     /** Same people as OPA's "view" rule: requester, backup owner and anyone on the approval chain. */
     private static boolean involves(AccessRequest r, String user) {
-        return r.requester.equals(user) || user.equals(r.backupOwner) || r.steps.stream().anyMatch(s ->
+        return r.requester.equals(user) || user.equals(r.targetUser) || user.equals(r.backupOwner) || r.steps.stream().anyMatch(s ->
                 csv(s.assignees).contains(user) || user.equals(s.decidedBy) || user.equals(s.delegatedFrom));
     }
 
@@ -590,6 +729,10 @@ public class RequestService {
         for (AccessRequest r : repo.findByStatusOrderBySeqDesc(AccessRequest.Status.PENDING_APPROVAL)) {
             ApprovalStep s = r.current();
             if (s == null || s.delegatedFrom != null) continue;
+            if (s.level.equals(GROUP_ADMIN)) {
+                moved += rerouteGroupStep(r, s);
+                continue;
+            }
             List<String> now = opa.decide(Map.of("action", "approvers", "user", r.requester, "requester", r.requester,
                     "step", s.level.startsWith("L1") ? "L1" : "L2")).approvers();
             if (!now.isEmpty() && !new LinkedHashSet<>(now).equals(new LinkedHashSet<>(csv(s.assignees)))) {
@@ -602,6 +745,24 @@ public class RequestService {
             }
         }
         return moved;
+    }
+
+    /** Moves a group step on when everyone it waits for is away or has left. */
+    private int rerouteGroupStep(AccessRequest r, ApprovalStep s) {
+        Set<String> gone = new LinkedHashSet<>(stringSet(opa.getData("platform/leavers")));
+        gone.addAll(stringSet(opa.getData("platform/inactive")));
+        if (!gone.containsAll(csv(s.assignees))) return 0;
+        String before = s.assignees;
+        try {
+            s.assignees = String.join(",", groupApprovers(csv(before).get(0), r.requester, r.targetUser));
+        } catch (ApiException e) {
+            log.warn("{} stays with {}: {}", r.id(), before, e.getMessage());
+            return 0;
+        }
+        s.note = "Moved from " + before + " to " + s.assignees + " (group admin away or has left)";
+        events.audit("system", "request.escalated", r.id(), s.level + " moved from " + before + " to " + s.assignees);
+        notifyCurrent(r, "Approval needed (escalated)");
+        return 1;
     }
 
     // ---- helpers -------------------------------------------------------------------
@@ -622,8 +783,16 @@ public class RequestService {
         ApprovalStep s = r.current();
         if (s != null) {
             csv(s.assignees).forEach(a -> events.notifyApproval(a, subject,
-                    r.id() + ": " + r.capability + " (" + describe(r) + ") for " + r.requester, r.id()));
+                    r.id() + ": " + r.capability + " (" + describe(r) + ") for "
+                            + (r.targetUser == null ? r.requester : r.targetUser), r.id()));
         }
+    }
+
+    private void notifyRequesterAndTarget(AccessRequest r, String subject, String body) {
+        Set<String> recipients = new LinkedHashSet<>();
+        recipients.add(r.requester);
+        if (r.targetUser != null) recipients.add(r.targetUser);
+        recipients.forEach(recipient -> events.notify(recipient, subject, body));
     }
 
     /** The option, or for joiners and leavers the person and date. */
