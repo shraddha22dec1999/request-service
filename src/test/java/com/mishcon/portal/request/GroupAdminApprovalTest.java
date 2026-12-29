@@ -7,6 +7,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
@@ -19,6 +20,7 @@ import java.util.Map;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.web.client.ResourceAccessException;
 
 /** Who is asked to approve Product group access. */
 class GroupAdminApprovalTest {
@@ -38,6 +40,7 @@ class GroupAdminApprovalTest {
                 List.of(new Clients.CapabilityView("Request Confluence space access", "Medium",
                         List.of("Read access", "Write access")),
                         new Clients.CapabilityView("Grant repository access", "Medium", List.of("Write access"))), null));
+        lenient().when(clients.portalKtConfirmed(anyString())).thenReturn(true);
         lenient().when(clients.ensureProductGroup(anyString())).thenReturn(new Clients.GroupOwnerView("manpreet"));
         lenient().when(opa.getData(anyString())).thenAnswer(i ->
                 i.<String>getArgument(0).startsWith("people/") ? Map.of("name", "Someone") : List.of());
@@ -80,6 +83,34 @@ class GroupAdminApprovalTest {
 
         assertEquals(1, service.rerouteNow());
         assertEquals("amit", r.steps.get(0).assignees);
+    }
+
+    @Test
+    void accessCannotBeRequestedBeforeTheKtIsConfirmed() {
+        lenient().when(clients.portalKtConfirmed("shraddha")).thenReturn(false);
+
+        assertEquals("KT_NOT_CONFIRMED", assertThrows(ApiException.class,
+                () -> service.create(writeAccess("shraddha", 0, 10), "shraddha")).code());
+        verify(repo, never()).saveAndFlush(any());
+    }
+
+    @Test
+    void accessIsRefusedWhenTheKtCannotBeChecked() {
+        lenient().when(clients.portalKtConfirmed("shraddha")).thenThrow(new ResourceAccessException("down"));
+
+        assertEquals("KT_CHECK_UNAVAILABLE", assertThrows(ApiException.class,
+                () -> service.create(writeAccess("shraddha", 0, 10), "shraddha")).code());
+    }
+
+    @Test
+    void joinerAndLeaverRequestsDoNotWaitForTheKt() {
+        for (String capability : List.of("Onboard a joiner", "Offboard a leaver", "Joiner journey", "Leaver journey")) {
+            // Stops at the unknown card, which is after the KT check.
+            assertEquals("BAD_CAPABILITY", assertThrows(ApiException.class, () -> service.create(
+                    new RequestController.CreateRequest("app_engg_catalogue", capability, "x", "x", "aman", true, 0, 0,
+                            null, null, null, null, null, null, null, null), "manpreet")).code());
+        }
+        verify(clients, never()).portalKtConfirmed(anyString());
     }
 
     @Test

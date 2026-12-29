@@ -44,6 +44,7 @@ class RequestServiceDuplicateRequestTest {
         service = new RequestService(repo, opa, events, clients, new ObjectMapper(), "",
                 new Lifecycle(opa, repo, "Europe/London"), List.of("product-services"));
         when(opa.require(any())).thenReturn(new OpaClient.Decision(true, List.of(), List.of()));
+        when(clients.portalKtConfirmed(REQUESTER)).thenReturn(true);
         when(clients.catalogue(CATALOGUE)).thenReturn(new Clients.CatalogueDetail(
                 new Clients.CatalogueView(CATALOGUE, "Product", "manpreet", "amit"),
                 List.of(new Clients.CapabilityView(CAPABILITY, "Medium", List.of(OPTION))), null));

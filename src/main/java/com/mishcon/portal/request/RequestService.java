@@ -80,6 +80,7 @@ public class RequestService {
         validateBackupOwner(user, in.backupOwner());
         opa.require(Map.of("action", "request", "user", user, "backup_owner", in.backupOwner(),
                 "catalog", in.catalogueId()));
+        requirePortalKt(in.capability(), user);
 
         Clients.CatalogueDetail cat = loadCatalogue(in.catalogueId());
         Clients.CapabilityView cap = cat.capabilities().stream().filter(c -> c.name().equals(in.capability()))
@@ -180,6 +181,25 @@ public class RequestService {
                 + ", backup owner " + r.backupOwner + "; status " + r.status);
         notifyCurrent(r, "Approval needed");
         return r;
+    }
+
+    /**
+     * Nobody can request access before confirming the portal KT document. Joiner and leaver
+     * requests are exempt: onboarding and removing someone's access must never wait for it.
+     */
+    private void requirePortalKt(String capability, String user) {
+        if (Lifecycle.actionFor(capability) != null || isJourney(capability)) return;
+        boolean confirmed;
+        try {
+            confirmed = clients.portalKtConfirmed(user);
+        } catch (RestClientException e) {
+            throw new ApiException(HttpStatus.BAD_GATEWAY, "KT_CHECK_UNAVAILABLE",
+                    "Could not check your KT confirmation. Try again in a moment.");
+        }
+        if (!confirmed) {
+            throw new ApiException(HttpStatus.FORBIDDEN, "KT_NOT_CONFIRMED",
+                    "Read and confirm the KT document in Knowledge & learning before you request access");
+        }
     }
 
     private String productTargetUser(RequestController.CreateRequest in, String user, boolean productCatalogue) {
