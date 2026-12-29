@@ -59,6 +59,20 @@ class RequestServiceApprovalNotificationTest {
         verify(events, never()).resolveApproval(anyString(), anyString());
     }
 
+    @Test
+    void superAdminCannotApproveGroupAccessOnBehalfOfItsOwner() {
+        request.targetUser = "priya";
+        request.steps.clear();
+        request.steps.add(new ApprovalStep(request, 0, "Group admin", "manpreet"));
+        RequestService serviceWithSuperAdmin = new RequestService(repo, opa, events, clients, new ObjectMapper(),
+                "super_admin_1", new Lifecycle(opa, repo, "Europe/London"));
+
+        assertThrows(ApiException.class, () -> serviceWithSuperAdmin.decide(
+                "REQ-1001", "super_admin_1", ApprovalStep.Decision.APPROVED, null));
+
+        verify(events, never()).resolveApproval(anyString(), anyString());
+    }
+
     private static AccessRequest pendingRequest() {
         AccessRequest request = new AccessRequest("catalogue", "capability", "option", "shraddha", "aman",
                 "Project", false, 1, 0, null, null, null, List.of());

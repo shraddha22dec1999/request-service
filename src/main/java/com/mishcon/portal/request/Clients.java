@@ -23,9 +23,21 @@ class Clients {
     record IntegrationLinks(String cmdbCiId, String cmdbUrl, String freshserviceServiceItemId, String freshserviceUrl) {}
 
     record CatalogueDetail(CatalogueView catalogue, List<CapabilityView> capabilities, IntegrationLinks integrationLinks) {}
+    record GroupOwnerView(String owner) {}
 
     CatalogueDetail catalogue(String id) {
         return bff.get().uri("/api/v1/catalogues/internal/{id}", id).retrieve().body(CatalogueDetail.class);
+    }
+
+    GroupOwnerView groupOwner(String name) {
+        return bff.get().uri("/api/v1/provisioning/directory/internal/groups/{name}/owner", name)
+                .retrieve().body(GroupOwnerView.class);
+    }
+
+    GroupOwnerView ensureProductGroup(String name) {
+        return bff.post().uri("/api/v1/provisioning/directory/internal/groups/ensure")
+                .body(Map.of("name", name))
+                .retrieve().body(GroupOwnerView.class);
     }
 
     List<Map<String, Object>> activity(String requestId) {

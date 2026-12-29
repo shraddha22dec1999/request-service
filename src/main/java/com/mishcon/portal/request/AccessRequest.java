@@ -4,7 +4,9 @@ import jakarta.persistence.*;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 @Entity
 @Table(name = "access_requests")
@@ -28,6 +30,7 @@ public class AccessRequest {
     String risk;
     String optionName;
     String requester;
+    String targetUser;
     String backupOwner;
     @Column(length = 2000)
     String justification;
@@ -56,6 +59,11 @@ public class AccessRequest {
     @Column(length = 4000)
     String directoryRequiredKts;
     LocalDate lastWorkingDay;
+    @ElementCollection(fetch = FetchType.EAGER)
+    @CollectionTable(name = "request_details", joinColumns = @JoinColumn(name = "request_seq"))
+    @MapKeyColumn(name = "detail_key", length = 64)
+    @Column(name = "detail_value", length = 2000)
+    Map<String, String> details = new LinkedHashMap<>();
 
     // ---- joiner and leaver requests only -------------------------------------------
     /** JOIN or LEAVE. Null for ordinary access requests. */
@@ -80,10 +88,19 @@ public class AccessRequest {
     AccessRequest(String catalogueId, String capability, String optionName, String requester, String backupOwner,
                   String justification, boolean permanent, int months, int days, String directoryGroupName,
                   String directoryGroupDescription, String directoryTargetUser, List<String> directoryRequiredKts) {
+        this(catalogueId, capability, optionName, requester, backupOwner, justification, permanent, months, days,
+                directoryGroupName, directoryGroupDescription, directoryTargetUser, directoryRequiredKts, null, Map.of());
+    }
+
+    AccessRequest(String catalogueId, String capability, String optionName, String requester, String backupOwner,
+                  String justification, boolean permanent, int months, int days, String directoryGroupName,
+                  String directoryGroupDescription, String directoryTargetUser, List<String> directoryRequiredKts,
+                  String targetUser, Map<String, String> details) {
         this.catalogueId = catalogueId;
         this.capability = capability;
         this.optionName = optionName;
         this.requester = requester;
+        this.targetUser = targetUser;
         this.backupOwner = backupOwner;
         this.justification = justification;
         this.permanent = permanent;
@@ -93,6 +110,7 @@ public class AccessRequest {
         this.directoryGroupDescription = directoryGroupDescription;
         this.directoryTargetUser = directoryTargetUser;
         this.directoryRequiredKts = directoryRequiredKts == null ? "" : String.join("\n", directoryRequiredKts);
+        this.details.putAll(details);
     }
 
     String id() {
