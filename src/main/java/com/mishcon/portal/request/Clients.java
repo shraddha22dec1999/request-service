@@ -29,6 +29,15 @@ class Clients {
         return bff.get().uri("/api/v1/catalogues/internal/{id}", id).retrieve().body(CatalogueDetail.class);
     }
 
+    record PortalKtView(boolean completed) {}
+
+    /** Has this person confirmed that they read the portal KT document? */
+    boolean portalKtConfirmed(String user) {
+        PortalKtView kt = bff.get().uri("/api/v1/provisioning/portal-kt/internal/{user}", user)
+                .retrieve().body(PortalKtView.class);
+        return kt != null && kt.completed();
+    }
+
     GroupOwnerView groupOwner(String name) {
         return bff.get().uri("/api/v1/provisioning/directory/internal/groups/{name}/owner", name)
                 .retrieve().body(GroupOwnerView.class);
