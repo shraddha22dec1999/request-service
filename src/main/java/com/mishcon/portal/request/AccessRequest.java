@@ -13,7 +13,7 @@ import java.util.Map;
 public class AccessRequest {
     /**
      * SCHEDULED: approved, waiting for its effective date (joiners and leavers).
-     * COMPLETED: a joiner or leaver change that has been carried out.
+     * COMPLETED: a joiner or leaver change, or a one-off Cloud change, that has been carried out.
      * REVOKED: access that was granted and has been taken away (it expired, or the person left).
      */
     public enum Status { PENDING_APPROVAL, SCHEDULED, PROVISIONING, ACTIVE, COMPLETED, REVOKED, REJECTED, CANCELLED, FAILED }
