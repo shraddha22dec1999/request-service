@@ -33,7 +33,7 @@ class RequestServiceApprovalNotificationTest {
     @BeforeEach
     void setUp() {
         service = new RequestService(repo, opa, events, clients, new ObjectMapper(), "",
-                new Lifecycle(opa, repo, "Europe/London"));
+                new Lifecycle(opa, repo, "Europe/London"), List.of());
         request = pendingRequest();
         when(repo.findById(1L)).thenReturn(Optional.of(request));
     }
@@ -65,7 +65,7 @@ class RequestServiceApprovalNotificationTest {
         request.steps.clear();
         request.steps.add(new ApprovalStep(request, 0, "Group admin", "manpreet"));
         RequestService serviceWithSuperAdmin = new RequestService(repo, opa, events, clients, new ObjectMapper(),
-                "super_admin_1", new Lifecycle(opa, repo, "Europe/London"));
+                "super_admin_1", new Lifecycle(opa, repo, "Europe/London"), List.of());
 
         assertThrows(ApiException.class, () -> serviceWithSuperAdmin.decide(
                 "REQ-1001", "super_admin_1", ApprovalStep.Decision.APPROVED, null));

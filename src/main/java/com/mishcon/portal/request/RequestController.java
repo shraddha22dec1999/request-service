@@ -126,6 +126,14 @@ public class RequestController {
         return service.list(scope, user).stream().map(RequestView::of).toList();
     }
 
+    /** The repositories a "Grant repository access" request can name, and how many at once. */
+    @GetMapping("/repositories")
+    public RepositoryOptions repositories() {
+        return new RepositoryOptions(service.productRepositories(), RequestService.MAX_REPOSITORIES);
+    }
+
+    public record RepositoryOptions(List<String> repositories, int max) {}
+
     @GetMapping("/{id}")
     public RequestView get(@PathVariable String id, @RequestHeader("X-User") String user) {
         return RequestView.of(service.get(id, user));
