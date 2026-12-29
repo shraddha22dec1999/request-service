@@ -56,9 +56,13 @@ public class RequestService {
     private final ObjectMapper json;
     private final Set<String> superAdmins;
     private final Lifecycle lifecycle;
+    private final List<String> productRepositories;
+    static final int MAX_REPOSITORIES = 10;
 
     public RequestService(RequestRepository repo, OpaClient opa, EventPublisher events, Clients clients,
-                          ObjectMapper json, @Value("${portal.super-admins:}") String superAdmins, Lifecycle lifecycle) {
+                          ObjectMapper json, @Value("${portal.super-admins:}") String superAdmins, Lifecycle lifecycle,
+                          @Value("${portal.product-repositories:}") List<String> productRepositories) {
+        this.productRepositories = productRepositories.stream().map(String::trim).filter(s -> !s.isEmpty()).toList();
         this.repo = repo;
         this.lifecycle = lifecycle;
         this.opa = opa;
@@ -86,14 +90,18 @@ public class RequestService {
         boolean productCatalogue = in.catalogueId().equals("app_engg_catalogue");
         String targetUser = productTargetUser(in, user, productCatalogue);
         Map<String, String> details = productDetails(in, productCatalogue);
-        String productGroup = productCatalogue
-                ? ProductAccessGroups.forRequest(in.capability(), in.option(), details) : null;
+        if (productCatalogue && in.capability().equals("Grant repository access")) {
+            details = Map.of("repository", String.join(", ", checkedRepositories(details.get("repository"))));
+        }
+        List<String> productGroups = productCatalogue
+                ? ProductAccessGroups.groupsForRequest(in.capability(), in.option(), details) : List.of();
+        boolean groupAccess = !productGroups.isEmpty();
         String action = Lifecycle.actionFor(in.capability());
         if (action == null && in.person() != null) {
             throw ApiException.badRequest("BAD_PERSON", "Person details are only for joiner and leaver requests");
         }
         boolean journey = isJourney(in.capability());
-        boolean timedAccess = !productCatalogue || productGroup != null
+        boolean timedAccess = !productCatalogue || groupAccess
                 || (in.capability().equalsIgnoreCase("Request an API key") && !in.option().equals("Revoke a key"));
         if (productCatalogue && !timedAccess && (!in.permanent() || in.months() != 0 || in.days() != 0)) {
             throw ApiException.badRequest("BAD_DURATION", "This Product request does not have an access duration");
@@ -105,9 +113,10 @@ public class RequestService {
 
         AccessRequest r = new AccessRequest(in.catalogueId(), in.capability(), in.option(), user, in.backupOwner(),
                 in.justification(), in.permanent(), in.months(), in.days(),
-                productGroup == null ? in.directoryGroupName() : productGroup,
+                // A request for several repositories has several groups; they follow from its details.
+                !groupAccess ? in.directoryGroupName() : productGroups.size() == 1 ? productGroups.get(0) : null,
                 in.directoryGroupDescription(),
-                productGroup == null ? in.directoryTargetUser() : targetUser,
+                !groupAccess ? in.directoryTargetUser() : targetUser,
                 in.directoryRequiredKts(), productCatalogue ? targetUser : null, details);
         r.catalogueName = cat.catalogue().name();
         r.risk = cap.risk();
@@ -137,8 +146,13 @@ public class RequestService {
         }
         rejectDuplicateRequest(r);
 
-        if (productGroup != null) {
-            String owner = clients.ensureProductGroup(productGroup).owner();
+        if (groupAccess) {
+            rejectGroupsAlreadyCovered(r, productGroups);
+            // The groups share one role group, so they all have the same admin.
+            String owner = null;
+            for (String group : productGroups) {
+                owner = clients.ensureProductGroup(group).owner();
+            }
             if (owner == null || owner.isBlank()) {
                 throw new ApiException(HttpStatus.BAD_GATEWAY, "GROUP_ADMIN_UNAVAILABLE",
                         "The Product access group has no configured admin");
@@ -281,6 +295,44 @@ public class RequestService {
             throw ApiException.conflict("DUPLICATE_REQUEST",
                     "An open or active request for the same access already exists.");
         }
+    }
+
+    /** The same person cannot be given a group twice, whoever asks and whatever else is in the request. */
+    private void rejectGroupsAlreadyCovered(AccessRequest candidate, List<String> groups) {
+        Instant now = Instant.now();
+        for (AccessRequest existing : repo.findByCatalogueIdAndCapabilityAndOptionNameAndStatusIn(
+                candidate.catalogueId, candidate.capability, candidate.optionName, DUPLICATE_REQUEST_STATUSES)) {
+            if (!isOpen(existing, now) || !targetKey(existing.targetUser).equals(targetKey(candidate.targetUser))) continue;
+            List<String> held = ProductAccessGroups.groupsForRequest(existing.capability, existing.optionName, existing.details);
+            if (held.stream().anyMatch(groups::contains)) {
+                Set<String> shared = new LinkedHashSet<>(ProductAccessGroups.repositories(candidate.details.get("repository")));
+                shared.retainAll(ProductAccessGroups.repositories(existing.details.get("repository")));
+                throw ApiException.conflict("DUPLICATE_REQUEST", (shared.isEmpty() ? "This access"
+                        : candidate.optionName + " to " + String.join(", ", shared))
+                        + " is already covered by " + existing.id() + ".");
+            }
+        }
+    }
+
+    /** The repositories people can ask for, for the request form. */
+    List<String> productRepositories() {
+        return productRepositories;
+    }
+
+    private List<String> checkedRepositories(String detail) {
+        List<String> chosen = ProductAccessGroups.repositories(detail);
+        if (chosen.isEmpty()) {
+            throw ApiException.badRequest("REQUEST_DETAILS_REQUIRED", "Choose at least one repository");
+        }
+        if (chosen.size() > MAX_REPOSITORIES) {
+            throw ApiException.badRequest("TOO_MANY_REPOSITORIES",
+                    "Choose at most " + MAX_REPOSITORIES + " repositories in one request");
+        }
+        List<String> unknown = chosen.stream().filter(name -> !productRepositories.contains(name)).toList();
+        if (!unknown.isEmpty()) {
+            throw ApiException.badRequest("UNKNOWN_REPOSITORY", "Unknown repository: " + String.join(", ", unknown));
+        }
+        return chosen;
     }
 
     private static boolean isOpen(AccessRequest request, Instant now) {

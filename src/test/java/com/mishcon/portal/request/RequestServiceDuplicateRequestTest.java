@@ -30,7 +30,7 @@ class RequestServiceDuplicateRequestTest {
     private static final String CATALOGUE = "app_engg_catalogue";
     private static final String CAPABILITY = "Grant repository access";
     private static final String OPTION = "Write access";
-    private static final Map<String, String> DETAILS = Map.of("repository", "mishcon/product-services");
+    private static final Map<String, String> DETAILS = Map.of("repository", "product-services");
 
     @Mock RequestRepository repo;
     @Mock OpaClient opa;
@@ -42,7 +42,7 @@ class RequestServiceDuplicateRequestTest {
     @BeforeEach
     void setUp() {
         service = new RequestService(repo, opa, events, clients, new ObjectMapper(), "",
-                new Lifecycle(opa, repo, "Europe/London"));
+                new Lifecycle(opa, repo, "Europe/London"), List.of("product-services"));
         when(opa.require(any())).thenReturn(new OpaClient.Decision(true, List.of(), List.of()));
         when(clients.catalogue(CATALOGUE)).thenReturn(new Clients.CatalogueDetail(
                 new Clients.CatalogueView(CATALOGUE, "Product", "manpreet", "amit"),
